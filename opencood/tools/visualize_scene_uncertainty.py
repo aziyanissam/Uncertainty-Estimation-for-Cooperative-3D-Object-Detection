@@ -1,22 +1,22 @@
 """
-Scene-level uncertainty figure (bird's-eye view of one V2V4Real frame).
+Scene uncertainty figure: one V2V4Real frame seen from above.
 
-LiDAR points of both CAVs (coloured per vehicle, in the ego frame), the
-ground-truth boxes, and every detection coloured by its predicted box-centre
-uncertainty sigma_c = sqrt(sigma_x^2 + sigma_y^2) in metres. One panel per
-method, all on the same colour scale, so the methods can be compared side by
-side on the same scene.
+It shows the LiDAR points of both vehicles (one colour per vehicle), the
+true boxes, and every detection coloured by how unsure the method is about
+its centre: sigma_c = sqrt(sigma_x^2 + sigma_y^2) in metres. One panel per
+method, all with the same colour scale, so the methods can be compared on
+the same scene.
 
-Per-box variances come from the same inference paths as the evaluation:
-VN and Laplace through visualize_object_uncertainty.run_method, MC-dropout
-as in inference_mc.py (T passes averaged before NMS, sample variance plus the
-observation noise written in the MC evaluation's infer.log).
+The variances come from the same code as the evaluation: VN and Laplace
+through visualize_object_uncertainty.run_method, MC-dropout as in
+inference_mc.py (T runs averaged before NMS, variance between runs plus the
+noise variance written in the MC evaluation's infer.log).
 
-Methods are repeated --method "key=value,..." strings, as in
+Methods are given as --method "key=value,..." strings, as in
 visualize_object_uncertainty.py, plus type=mc with:
-    model_dir=...       MC model folder (config with the V2V4Real test set)
-    noise_log=...       infer.log of the MC evaluation (observation noise)
-    passes=20           MC forward passes
+    model_dir=...       MC model folder (config set to V2V4Real test)
+    noise_log=...       infer.log of the MC evaluation (noise variance)
+    passes=20           number of MC runs
 """
 
 import argparse
@@ -47,6 +47,7 @@ CAV_COLOURS = ["#c0504d", "#4f9a4a"]  # ego, other CAV (as in imgs/scene1.png)
 
 
 def parse_args():
+    """Read the command-line options (see the top of this file for --method)."""
     p = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     p.add_argument("--method", action="append", required=True)
     p.add_argument("--frames", type=int, nargs="+", required=True)
@@ -60,6 +61,9 @@ def parse_args():
 
 
 def parse_method(text):
+    """Turn one --method "key=value,..." string into a dict with defaults
+    (laplace: scope=heads, part=total, num_samples=200; vn: part=aleatoric;
+    mc: passes=20, and noise_log is required)."""
     spec = dict(kv.split("=", 1) for kv in text.split(","))
     for key in ("label", "type", "model_dir"):
         if key not in spec:
@@ -78,7 +82,10 @@ def parse_method(text):
 
 
 def mc_noise_var(log_path):
-    """Observation-noise variance printed by inference_mc.py."""
+    """Read the noise variance that inference_mc.py printed in its log.
+
+    It reads the line "[MC] Observation noise variance ...: [7 values]", so
+    the figure uses exactly the same noise as the reported results."""
     with open(log_path) as f:
         for line in f:
             m = re.search(r"\[MC\] Observation noise variance.*?:\s*(\[.*\])",
@@ -89,6 +96,12 @@ def mc_noise_var(log_path):
 
 
 def run_mc(spec, frames, dataset, device, seed):
+    """
+    MC-dropout detections with a variance per box, the same way as
+    inference_mc.py: T runs with mc_dropout on, mean probability and mean box
+    per anchor, variance = variance between runs + noise variance, then one
+    NMS on the mean. The random seed is seed + frame.
+    """
     hypes, model = load_model(spec["model_dir"], device)
     enable_mc_dropout(model)
     noise = mc_noise_var(spec["noise_log"]).to(device)
@@ -118,8 +131,8 @@ def run_mc(spec, frames, dataset, device, seed):
 
 
 def cav_points(dataset, frame):
-    """LiDAR points of every CAV in the ego frame, ego first, and each CAV's
-    position in the ego frame."""
+    """LiDAR points of every vehicle in the ego frame (ego first), and the
+    position of each vehicle in the ego frame."""
     base = dataset.retrieve_base_data(frame, cur_ego_pose_flag=True)
     items = sorted(base.items(), key=lambda kv: not kv[1]["ego"])
     pts, origins = [], []
@@ -132,6 +145,8 @@ def cav_points(dataset, frame):
 
 
 def main():
+    """Run every method on the chosen frames and save one figure per frame,
+    one panel per method, all with the same colour scale."""
     args = parse_args()
     specs = [parse_method(m) for m in args.method]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

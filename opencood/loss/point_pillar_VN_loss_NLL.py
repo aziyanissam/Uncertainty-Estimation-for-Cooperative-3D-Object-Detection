@@ -1,3 +1,30 @@
+"""
+Loss for variance-network models, with a (beta-)Gaussian NLL.
+
+Used by the "VN beta-NLL" models (point_pillar_*_VN.py, loss
+core_method ``point_pillar_VN_loss_NLL``). The loss has three parts:
+
+    total = cls_weight * focal loss            (class, same as baseline)
+          + reg        * SmoothL1(rm, target)  (box mean, same as baseline)
+          + unc_weight * beta-NLL(rm_logvar)   (box variance, new)
+
+Important choice: the box MEAN is still trained only by the normal
+SmoothL1 loss. The NLL gets a detached mean (``detach_mean: true``), so it
+only trains the variance head. Learning the uncertainty therefore cannot
+change the detections, and AP stays at the baseline level.
+
+Settings (loss.args in the yaml)
+--------------------------------
+    cls_weight, reg      same as the baseline PointPillarLoss
+    log_var_min/max      limits for the predicted log-variance (-7 / 7)
+    beta_nll             beta of beta-NLL (0 = plain NLL; thesis: 0.5)
+    unc_weight           weight of the NLL part (default 1.0)
+    detach_mean          stop the NLL from changing the mean (default True)
+
+All box values are encoded [x, y, z, h, w, l, yaw]. For yaw the sin trick
+is used (add_sin_difference), so the variance of value 6 is the variance
+of sin(dyaw).
+"""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -30,6 +57,7 @@ class WeightedSmoothL1Loss(nn.Module):
 
     @staticmethod
     def smooth_l1_loss(diff, beta):
+        """Smooth L1 of each element of diff (plain L1 if beta < 1e-5)."""
         if beta < 1e-5:
             loss = torch.abs(diff)
         else:
@@ -67,24 +95,33 @@ class WeightedSmoothL1Loss(nn.Module):
 
 class GaussianNLLRegLoss(nn.Module):
     """
-    Heteroscedastic Gaussian negative log-likelihood (constant dropped).
+    Gaussian NLL with a variance per box value (the constant is left out).
 
-    L = 0.5 * exp(-s) * diff^2 + 0.5 * s
-    where s = log(sigma^2)
+        L = 0.5 * exp(-s) * diff^2 + 0.5 * s,   s = log(variance)
 
-    The optimum is exp(s) = diff^2, so exp(logvar) is a calibrated
-    per-dimension variance.
+    L is smallest when exp(s) = diff^2, so the model learns a variance that
+    matches its real squared error.
 
     beta > 0 gives beta-NLL (Seitzer et al., ICLR 2022): each element is
-    weighted by stop_grad(sigma^2)^beta. This damps the exp(-s) gradient
-    blow-up from very confident predictions without moving the optimum.
-    beta = 0 is the plain NLL.
+    multiplied by variance^beta (without gradient). Without this, anchors with
+    a very small variance get huge gradients (from exp(-s)) and training
+    becomes unstable. The best variance stays the same. beta = 0 is the plain
+    NLL.
     """
 
     def __init__(self,
                  logvar_min=-7.0,
                  logvar_max=7.0,
                  beta=0.0):
+        """
+        Parameters
+        ----------
+        logvar_min, logvar_max : float
+            The log-variance is limited to this range (for stability; the same
+            limits are used at test time).
+        beta : float
+            beta of beta-NLL; 0 = plain NLL.
+        """
         super().__init__()
 
         self.logvar_min = logvar_min
@@ -96,19 +133,31 @@ class GaussianNLLRegLoss(nn.Module):
                 target,
                 logvar,
                 weights=None):
+        """
+        Parameters
+        ----------
+        input   : (B, #anchors, 7) predicted box mean (encoded)
+        target  : (B, #anchors, 7) encoded box target
+        logvar  : (B, #anchors, 7) predicted log-variance
+        weights : (B, #anchors) anchor weights (1 / number of positives on
+                  positive anchors, 0 elsewhere), or None
+
+        Returns
+        -------
+        (B, #anchors, 7) loss per element (not summed).
+        """
 
         target = torch.where(torch.isnan(target), input, target) #To avoid nan errors
 
         diff = input - target
 
-        # optional clamp
+        # limit the log-variance
         logvar = torch.clamp(
             logvar,
             self.logvar_min,
             self.logvar_max
         )
 
-        #check min and max of your logvar.min(), logvar.max() check this value
 
         precision = torch.exp(-logvar)
 
@@ -124,7 +173,15 @@ class GaussianNLLRegLoss(nn.Module):
 
 
 class PointPillarVNLossNLL(nn.Module):
+    """
+    beta-NLL loss: the normal PointPillar loss (focal loss for the
+    class + SmoothL1 for the boxes) plus a beta-NLL term that trains the
+    variance head. See the top of this file. Needs "psm", "rm" and "rm_logvar"
+    in output_dict.
+    """
+
     def __init__(self, args):
+        """args = the loss.args part of the yaml config."""
         super(PointPillarVNLossNLL, self).__init__()
         self.reg_loss_func = WeightedSmoothL1Loss()
         logvar_min = args.get('log_var_min', -7.0)
@@ -133,9 +190,9 @@ class PointPillarVNLossNLL(nn.Module):
             logvar_min=logvar_min,
             logvar_max=logvar_max,
             beta=args.get('beta_nll', 0.0))
-        # SmoothL1 keeps training the box mean exactly like the baseline;
-        # the NLL only trains the variance (on a detached mean), so
-        # uncertainty learning cannot degrade detection AP.
+        # SmoothL1 trains the box mean exactly like the baseline. The
+        # uncertainty term only trains the variance (it gets a detached mean),
+        # so learning the uncertainty cannot make the detections (AP) worse.
         self.unc_weight = args.get('unc_weight', 1.0)
         self.detach_mean = args.get('detach_mean', True)
         self.alpha = 0.25
@@ -147,10 +204,14 @@ class PointPillarVNLossNLL(nn.Module):
 
     def forward(self, output_dict, target_dict):
         """
-        Parameters
-        ----------
-        output_dict : dict
-        target_dict : dict
+        Compute the total loss of one batch.
+
+        output_dict: psm [B, A, H, W], rm [B, 7A, H, W], rm_logvar [B, 7A, H, W].
+        target_dict: pos_equal_one and neg_equal_one ([B, H, W, A]) and
+        targets ([B, H, W, 7A]).
+
+        Returns the total loss (one number). The parts are saved in
+        self.loss_dict for logging.
         """
         rm = output_dict['rm']
         psm = output_dict['psm']
@@ -165,6 +226,9 @@ class PointPillarVNLossNLL(nn.Module):
         box_cls_labels_neg = \
             box_cls_labels_neg.view(psm.shape[0], -1).contiguous()
 
+        # Anchor weights, same as the baseline: positive and negative anchors
+        # count for the class loss, only positive anchors for the box loss.
+        # Both are divided by the number of positive anchors.
         positives = box_cls_labels > 0
         negatives = box_cls_labels_neg > 0
 
@@ -193,7 +257,7 @@ class PointPillarVNLossNLL(nn.Module):
         cls_loss = cls_loss_src.sum() / psm.shape[0]
         conf_loss = cls_loss * self.cls_weight
 
-        # regression
+        # Box values: [B, 7A, H, W] -> [B, H*W*A, 7] (one row per anchor)
         rm = rm.permute(0, 2, 3, 1).contiguous()
         rm = rm.view(rm.size(0), -1, 7)
         rm_logvar = rm_logvar.permute(0, 2, 3, 1).contiguous()
@@ -203,16 +267,17 @@ class PointPillarVNLossNLL(nn.Module):
         box_preds_sin, reg_targets_sin = self.add_sin_difference(rm,
                                                                  targets)
 
-        # box mean: same SmoothL1 regression as the baseline
+        # Box mean: same SmoothL1 loss as the baseline
         loc_loss_src = self.reg_loss_func(box_preds_sin,
                                           reg_targets_sin,
                                           weights=reg_weights)
         reg_loss = loc_loss_src.sum() / rm.shape[0]
         reg_loss *= self.reg_coe
 
-        # variance: Gaussian NLL around the (detached) predicted mean
-        # the sin-encoded yaw target also depends on the predicted angle,
-        # so both sides must be detached to keep this loss off the mean
+        # Variance: beta-NLL around the predicted mean, which is
+        # detached. The sin-encoded yaw target also depends on the predicted
+        # angle, so the target is detached too; then this loss cannot change
+        # the mean.
         if self.detach_mean:
             mean_for_unc = box_preds_sin.detach()
             target_for_unc = reg_targets_sin.detach()
@@ -295,6 +360,12 @@ class PointPillarVNLossNLL(nn.Module):
 
     @staticmethod
     def add_sin_difference(boxes1, boxes2, dim=6):
+        """
+        Yaw trick from SECOND: the predicted yaw becomes sin(yaw_pred) cos(yaw_gt)
+        and the true yaw becomes cos(yaw_pred) sin(yaw_gt). Their difference is
+        sin(yaw_pred - yaw_gt). This is smooth, and a 180-degree flip counts as no
+        error.
+        """
         assert dim != -1
         rad_pred_encoding = torch.sin(boxes1[..., dim:dim + 1]) * \
                             torch.cos(boxes2[..., dim:dim + 1])

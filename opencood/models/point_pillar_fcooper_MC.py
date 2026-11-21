@@ -1,3 +1,22 @@
+"""
+F-Cooper with MC-dropout (thesis method "MC-dropout").
+
+The model in short:
+  LiDAR points -> PillarVFE (features of small vertical columns, "pillars")
+  -> PointPillarScatter (pillars -> 2-D bird's-eye-view (BEV) image)
+  -> 2-D CNN backbone -> fusion of the vehicles -> 1x1-conv heads
+  (cls_head: one score per anchor, reg_head: 7 box values per anchor).
+Fusion: for every BEV cell, take the maximum over the vehicles (SpatialFusion).
+
+Only change from the normal F-Cooper: one extra dropout layer, ``mc_dropout``,
+on the fused BEV feature just before cls_head / reg_head (rate
+``mc_dropout_p`` in the config; the thesis uses 0.2 and 0.7). The model is
+trained with it from the start. At test time opencood/tools/inference_mc.py
+switches ONLY this layer on and runs the model T times; how much the T
+results differ is the model (epistemic) uncertainty.
+
+Output: {'psm': [B, A, H, W] class logits, 'rm': [B, 7A, H, W] box values}.
+"""
 import torch
 import torch.nn as nn
 
@@ -11,18 +30,20 @@ from opencood.models.sub_modules.f_cooper_fuse import SpatialFusion
 
 
 class PointPillarFCooperMC(nn.Module):
+    """F-Cooper with MC-dropout; see the module docstring."""
+
     def __init__(self, args):
         super(PointPillarFCooperMC, self).__init__()
 
         self.max_cav = args['max_cav']
-        # PIllar VFE
+        # Pillar feature encoder
         self.pillar_vfe = PillarVFE(args['pillar_vfe'],
                                     num_point_features=4,
                                     voxel_size=args['voxel_size'],
                                     point_cloud_range=args['lidar_range'])
         self.scatter = PointPillarScatter(args['point_pillar_scatter'])
         self.backbone = BaseBEVBackbone(args['base_bev_backbone'], 64)
-        # used to downsample the feature map for efficient computation
+        # optional layer that makes the feature map smaller (faster)
         self.shrink_flag = False
         if 'shrink_header' in args:
             self.shrink_flag = True
@@ -34,6 +55,8 @@ class PointPillarFCooperMC(nn.Module):
             self.naive_compressor = NaiveCompressor(256, args['compression'])
 
         self.fusion_net = SpatialFusion()
+        # MC-dropout layer: the ONLY dropout used for uncertainty; kept on at
+        # test time by inference_mc.enable_mc_dropout().
         self.mc_dropout = nn.Dropout(
             p=args.get('mc_dropout_p', 0.2)
         )
@@ -48,7 +71,7 @@ class PointPillarFCooperMC(nn.Module):
 
     def backbone_fix(self):
         """
-        Fix the parameters of backbone during finetune on timedelay。
+        Freeze the backbone and head weights (used for fine-tuning).
         """
         for p in self.pillar_vfe.parameters():
             p.requires_grad = False
@@ -72,13 +95,28 @@ class PointPillarFCooperMC(nn.Module):
             p.requires_grad = False
 
     def forward(self, data_dict):
+        """
+        Run the detector on one batch.
+
+        Parameters
+        ----------
+        data_dict : dict
+            The "ego" part of an OpenCOOD batch: processed_lidar
+            (voxel_features, voxel_coords, voxel_num_points), record_len
+            (number of vehicles per sample) and the pose inputs.
+
+        Returns
+        -------
+        dict with 'psm' and 'rm'. mc_dropout is only active when the layer
+        is in train mode (during training, or switched on by inference_mc.py).
+        """
         voxel_features = data_dict['processed_lidar']['voxel_features']
         voxel_coords = data_dict['processed_lidar']['voxel_coords']
         voxel_num_points = data_dict['processed_lidar']['voxel_num_points']
         record_len = data_dict['record_len']
         spatial_correction_matrix = data_dict['spatial_correction_matrix']
 
-        # B, max_cav, 3(dt dv infra), 1, 1
+        # shape: B, max_cav, 3 (time delay, velocity, infra flag), 1, 1
         prior_encoding =\
             data_dict['prior_encoding'].unsqueeze(-1).unsqueeze(-1)
 
@@ -93,15 +131,16 @@ class PointPillarFCooperMC(nn.Module):
         batch_dict = self.backbone(batch_dict)
 
         spatial_features_2d = batch_dict['spatial_features_2d']
-        # downsample feature to reduce memory
+        # make the feature map smaller to save memory
         if self.shrink_flag:
             spatial_features_2d = self.shrink_conv(spatial_features_2d)
-        # compressor
+        # optional feature compression
         if self.compression:
             spatial_features_2d = self.naive_compressor(spatial_features_2d)
 
         fused_feature = self.fusion_net(spatial_features_2d, record_len)
 
+        # Element-wise dropout on the fused feature (the only change vs. baseline).
         fused_feature = self.mc_dropout(fused_feature)
         psm = self.cls_head(fused_feature)
         rm = self.reg_head(fused_feature)

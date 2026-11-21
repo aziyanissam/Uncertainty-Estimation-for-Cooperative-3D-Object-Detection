@@ -1,3 +1,16 @@
+"""
+Normal OpenCOOD test, without uncertainty.
+
+Runs a trained detector once on every V2V4Real test frame and writes AP, TP
+and FP at IoU 0.3 / 0.5 / 0.7 to <model_dir>/eval.yaml. This gives the
+"Baseline" rows of the thesis tables. For uncertainty use
+inference_laplace.py, inference_mc.py or inference_vn.py.
+
+Usage
+-----
+    python opencood/tools/inference.py --model_dir opencood/logs/<run> \
+        --fusion_method intermediate
+"""
 import argparse
 import os
 import time
@@ -14,6 +27,7 @@ from opencood.utils import eval_utils
 
 
 def test_parser():
+    """Read the normal OpenCOOD test options."""
     parser = argparse.ArgumentParser(description="synthetic data generation")
     parser.add_argument('--model_dir', type=str, required=True,
                         help='Continued training path')
@@ -38,6 +52,7 @@ def test_parser():
 
 
 def main():
+    """Test the model in --model_dir on the test set from its config."""
     opt = test_parser()
     assert opt.fusion_method in ['late', 'early', 'intermediate', 'nofusion']
     assert not (opt.show_vis and opt.show_sequence), \
@@ -60,7 +75,7 @@ def main():
 
     print('Creating Model')
     model = train_utils.create_model(hypes)
-    # we assume gpu is necessary
+    # a GPU is expected
     if torch.cuda.is_available():
         model.cuda()
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -70,16 +85,10 @@ def main():
     _, model = train_utils.load_saved_model(saved_path, model)
     model.eval()
 
-    # Create the dictionary for evaluation
+    # Counters for the evaluation
     result_stat = {0.5: {'tp': [], 'fp': [], 'gt': 0},
-                   0.3: {'tp': [], 'fp': [], 'gt': 0}}
-    result_stat_short = {0.5: {'tp': [], 'fp': [], 'gt': 0},
-                         0.3: {'tp': [], 'fp': [], 'gt': 0}}
-    result_stat_middle = {0.5: {'tp': [], 'fp': [], 'gt': 0},
-                          0.3: {'tp': [], 'fp': [], 'gt': 0}}
-    result_stat_long = {0.5: {'tp': [], 'fp': [], 'gt': 0},
-                        0.3: {'tp': [], 'fp': [], 'gt': 0}}
-
+                   0.3: {'tp': [], 'fp': [], 'gt': 0},
+                   0.7: {'tp': [], 'fp': [], 'gt': 0}}
     if opt.show_sequence:
         vis = o3d.visualization.Visualizer()
         vis.create_window()
@@ -89,9 +98,9 @@ def main():
         vis.get_render_option().line_width = 10
         vis.get_render_option().show_coordinate_frame = True
 
-        # used to visualize lidar points
+        # for drawing the LiDAR points
         vis_pcd = o3d.geometry.PointCloud()
-        # used to visualize object bounding box, maximum 50
+        # for drawing the boxes (at most 500)
         vis_aabbs_gt = []
         vis_aabbs_pred = []
         for _ in range(500):
@@ -126,7 +135,7 @@ def main():
             else:
                 raise NotImplementedError('Only early, late and intermediate'
                                           'fusion is supported.')
-            # overall calculating
+            # count TP / FP for AP
             eval_utils.caluclate_tp_fp(pred_box_tensor,
                                        pred_score,
                                        gt_box_tensor,
@@ -137,54 +146,11 @@ def main():
                                        gt_box_tensor,
                                        result_stat,
                                        0.3)
-            # short range
             eval_utils.caluclate_tp_fp(pred_box_tensor,
                                        pred_score,
                                        gt_box_tensor,
-                                       result_stat_short,
-                                       0.5,
-                                       left_range=0,
-                                       right_range=30)
-            eval_utils.caluclate_tp_fp(pred_box_tensor,
-                                       pred_score,
-                                       gt_box_tensor,
-                                       result_stat_short,
-                                       0.3,
-                                       left_range=0,
-                                       right_range=30)
-
-            # middle range
-            eval_utils.caluclate_tp_fp(pred_box_tensor,
-                                       pred_score,
-                                       gt_box_tensor,
-                                       result_stat_middle,
-                                       0.5,
-                                       left_range=30,
-                                       right_range=50)
-            eval_utils.caluclate_tp_fp(pred_box_tensor,
-                                       pred_score,
-                                       gt_box_tensor,
-                                       result_stat_middle,
-                                       0.3,
-                                       left_range=30,
-                                       right_range=50)
-
-            # right range
-            eval_utils.caluclate_tp_fp(pred_box_tensor,
-                                       pred_score,
-                                       gt_box_tensor,
-                                       result_stat_long,
-                                       0.5,
-                                       left_range=50,
-                                       right_range=100)
-            eval_utils.caluclate_tp_fp(pred_box_tensor,
-                                       pred_score,
-                                       gt_box_tensor,
-                                       result_stat_long,
-                                       0.3,
-                                       left_range=50,
-                                       right_range=100)
-
+                                       result_stat,
+                                       0.7)
             if opt.save_npy:
                 npy_save_path = os.path.join(opt.model_dir, 'npy')
                 if not os.path.exists(npy_save_path):
@@ -244,17 +210,7 @@ def main():
                 vis.update_renderer()
                 time.sleep(0.001)
 
-    eval_utils.eval_final_results(result_stat,
-                                  opt.model_dir)
-    eval_utils.eval_final_results(result_stat_short,
-                                  opt.model_dir,
-                                  "short")
-    eval_utils.eval_final_results(result_stat_middle,
-                                  opt.model_dir,
-                                  "middle")
-    eval_utils.eval_final_results(result_stat_long,
-                                  opt.model_dir,
-                                  "long")
+    eval_utils.eval_final_results(result_stat, opt.model_dir)
     if opt.show_sequence:
         vis.destroy_window()
 

@@ -1,3 +1,15 @@
+"""
+Normal CoBEVT detector (LiDAR only, PointPillar backbone).
+
+The model in short:
+  LiDAR points -> PillarVFE (features of small vertical columns, "pillars")
+  -> PointPillarScatter (pillars -> 2-D bird's-eye-view (BEV) image)
+  -> 2-D CNN backbone -> fusion of the vehicles -> 1x1-conv heads
+  (cls_head: one score per anchor, reg_head: 7 box values per anchor).
+Fusion: CoBEVT's swap-attention (FAX) layers mix the BEV features of the vehicles (SwapFusionEncoder).
+
+Output: {'psm': [B, A, H, W] class logits, 'rm': [B, 7A, H, W] box values}.
+"""
 import torch
 import torch.nn as nn
 from einops import rearrange, repeat
@@ -13,18 +25,20 @@ from opencood.models.sub_modules.fuse_utils import regroup
 
 
 class PointPillarCoBEVT(nn.Module):
+    """CoBEVT baseline; see the module docstring."""
+
     def __init__(self, args):
         super(PointPillarCoBEVT, self).__init__()
 
         self.max_cav = args['max_cav']
-        # PIllar VFE
+        # Pillar feature encoder
         self.pillar_vfe = PillarVFE(args['pillar_vfe'],
                                     num_point_features=4,
                                     voxel_size=args['voxel_size'],
                                     point_cloud_range=args['lidar_range'])
         self.scatter = PointPillarScatter(args['point_pillar_scatter'])
         self.backbone = BaseBEVBackbone(args['base_bev_backbone'], 64)
-        # used to downsample the feature map for efficient computation
+        # optional layer that makes the feature map smaller (faster)
         self.shrink_flag = False
         if 'shrink_header' in args:
             self.shrink_flag = True
@@ -47,7 +61,7 @@ class PointPillarCoBEVT(nn.Module):
 
     def backbone_fix(self):
         """
-        Fix the parameters of backbone during finetune on timedelay。
+        Freeze the backbone and head weights (used for fine-tuning).
         """
         for p in self.pillar_vfe.parameters():
             p.requires_grad = False
@@ -71,6 +85,20 @@ class PointPillarCoBEVT(nn.Module):
             p.requires_grad = False
 
     def forward(self, data_dict):
+        """
+        Run the detector on one batch.
+
+        Parameters
+        ----------
+        data_dict : dict
+            The "ego" part of an OpenCOOD batch: processed_lidar
+            (voxel_features, voxel_coords, voxel_num_points), record_len
+            (number of vehicles per sample) and the pose inputs.
+
+        Returns
+        -------
+        dict with 'psm' (class logits) and 'rm' (encoded box values).
+        """
         voxel_features = data_dict['processed_lidar']['voxel_features']
         voxel_coords = data_dict['processed_lidar']['voxel_coords']
         voxel_num_points = data_dict['processed_lidar']['voxel_num_points']
@@ -88,10 +116,10 @@ class PointPillarCoBEVT(nn.Module):
         batch_dict = self.backbone(batch_dict)
 
         spatial_features_2d = batch_dict['spatial_features_2d']
-        # downsample feature to reduce memory
+        # make the feature map smaller to save memory
         if self.shrink_flag:
             spatial_features_2d = self.shrink_conv(spatial_features_2d)
-        # compressor
+        # optional feature compression
         if self.compression:
             spatial_features_2d = self.naive_compressor(spatial_features_2d)
 

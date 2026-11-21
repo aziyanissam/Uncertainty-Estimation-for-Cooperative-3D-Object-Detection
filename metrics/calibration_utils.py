@@ -1,47 +1,59 @@
 """
-Paper-style uncertainty calibration utilities.
+Two numbers that say how good the predicted box variance is:
+regression ECE and NLL.
 
-Implements the calibration definitions used by:
-  Feng et al., "Can We Trust You? On Calibration of a Probabilistic
-  Object Detector for Autonomous Driving" (2019).
+Both use the same data: every positive anchor (pos_equal_one = anchor that
+matches a ground-truth box) and its 7 encoded box values
+[x, y, z, h, w, l, sin(dyaw)]. For each value the method gives a mean and a
+variance, and we treat the prediction as a Gaussian N(mean, variance).
 
-Classification:
-  Equal-width confidence bins. In each bin compare mean predicted object
-  probability with empirical object frequency, then compute weighted ECE.
+Regression ECE (Feng et al., 2019, "Can We Trust You? ...")
+  If the variance is right, the true value should fall below the 10 %
+  quantile of the Gaussian in 10 % of the cases, below the 50 % quantile
+  in 50 % of the cases, and so on. We check this for 10 levels
+  p = 0.05, 0.15, ..., 0.95 and take the mean gap |measured - p|.
+  This is done for each of the 7 box values; the result is the mean of
+  the 7 numbers. 0 = perfect, about 0.5 = worst.
 
-Regression:
-  For each encoded box-regression dimension independently, assume the
-  predictive marginal is Gaussian N(mean, variance). For confidence levels
-  p in (0,1), compare p with the empirical frequency
-      P(Y <= F^{-1}(p)).
-  This is equivalent to checking whether PIT values F(Y) are Uniform(0,1).
+  Example: if 30 % of the true values fall below the 5 % quantile, the
+  variance is too small (the model is over-confident), and the ECE is
+  large.
 
-This module accumulates only sufficient statistics, so it does not need to
-save millions of dense anchor/pixel predictions.
+  (Technically: we compute the "PIT value" Phi((y - mean) / std) for each
+  value and check that these PIT values are uniform on [0, 1].)
+
+NLL (negative log-likelihood)
+  How likely the true values are under the predicted Gaussian:
+      NLL = 0.5 * (log(2 pi var) + (y - mean)^2 / var),
+  added up over the 7 box values and then averaged over positive anchors
+  (nats per box). Lower is better. It punishes both too small and too large
+  variances.
+
+Only running counts and sums are stored, so the millions of anchor
+predictions never need to be kept in memory.
+
+Usage (all inference scripts do this)
+    acc = RegressionCalibrationAccumulator(n_reg_levels=10)
+    for batch in test_loader:
+        ...
+        acc.update(reg_mean, reg_var, batch)       # [B, 7A, H, W]
+    eval_utils.eval_final_results(result_stat, out_dir, acc.summary())
 """
-import csv
-import json
-import os
+import math
+
 import numpy as np
 import torch
 
 
 def _normal_cdf(z):
-    # Phi(z) without SciPy: 0.5 * (1 + erf(z/sqrt(2))).
-    return 0.5 * (1.0 + torch.erf(z / np.sqrt(2.0)))
-
-
-def _get_label_dict(batch_data):
-    ego = batch_data["ego"]
-    if "label_dict" not in ego:
-        raise KeyError(
-            "batch_data['ego']['label_dict'] is required for paper-style "
-            "calibration, but was not found."
-        )
-    return ego["label_dict"]
+    """Standard normal CDF Phi(z) for a torch tensor."""
+    # Phi(z) = 0.5 * (1 + erf(z / sqrt(2))), so SciPy is not needed.
+    return 0.5 * (1.0 + torch.erf(z / math.sqrt(2.0)))
 
 
 def _get_reg_targets(label_dict):
+    """Get the encoded box targets [B, H, W, 7A] from the label dict
+    (OpenCOOD calls them "targets"; two other names are also accepted)."""
     for key in ("targets", "reg_targets", "regression_targets"):
         if key in label_dict:
             return label_dict[key]
@@ -52,23 +64,22 @@ def _get_reg_targets(label_dict):
 
 
 def _as_bhwa(x, anchors):
-    """Convert common classification-label layouts to [B,H,W,A]."""
+    """Bring an anchor label tensor to the shape [B, H, W, A]."""
     if x.ndim != 4:
-        raise ValueError(f"Expected a 4-D classification tensor, got {tuple(x.shape)}")
+        raise ValueError(f"Expected a 4-D label tensor, got {tuple(x.shape)}")
     # OpenCOOD labels are normally [B,H,W,A].
     if x.shape[-1] == anchors:
         return x
-    # Defensive support for [B,A,H,W].
+    # Also accept [B, A, H, W].
     if x.shape[1] == anchors:
         return x.permute(0, 2, 3, 1).contiguous()
     raise ValueError(
-        f"Cannot align classification label shape {tuple(x.shape)} "
-        f"with {anchors} anchors."
+        f"Cannot align label shape {tuple(x.shape)} with {anchors} anchors."
     )
 
 
 def _reg_to_bhwa7(x, anchors):
-    """Convert [B,7*A,H,W] or [B,H,W,7*A] to [B,H,W,A,7]."""
+    """Bring [B, 7*A, H, W] or [B, H, W, 7*A] to [B, H, W, A, 7]."""
     if x.ndim == 5 and x.shape[-2:] == (anchors, 7):
         return x
     if x.ndim != 4:
@@ -82,199 +93,116 @@ def _reg_to_bhwa7(x, anchors):
     return x.reshape(x.shape[0], x.shape[1], x.shape[2], anchors, 7)
 
 
-class PaperCalibrationAccumulator:
+class RegressionCalibrationAccumulator:
     """
-    Streaming classification + marginal-regression calibration evaluator.
+    Collects regression ECE and NLL frame by frame.
 
-    Regression dimension names follow the OpenCOOD 7-D encoded target order
-    used by the supplied scripts: [x, y, z, h, w, l, yaw].
+    Stored counts (over all frames so far)
+    --------------------------------------
+    reg_levels : [L]     the levels p_l = (l + 0.5) / L
+    reg_below  : [7, L]  for each box value: how many PIT values are <= p_l
+    reg_count  : [7]     for each box value: how many PIT values in total
+    nll_sum, nll_count   sum and count of the per-anchor NLL
     """
-    def __init__(self, n_cls_bins=10, n_reg_levels=10, eps=1e-8):
-        self.n_cls_bins = int(n_cls_bins)
+
+    def __init__(self, n_reg_levels=10, eps=1e-8):
+        """
+        Parameters
+        ----------
+        n_reg_levels : int
+            Number of levels L for the ECE (thesis: 10).
+        eps : float
+            Smallest allowed variance (avoids division by zero).
+        """
         self.n_reg_levels = int(n_reg_levels)
         self.eps = float(eps)
 
-        self.cls_edges = np.linspace(0.0, 1.0, self.n_cls_bins + 1)
-        self.cls_count = np.zeros(self.n_cls_bins, dtype=np.int64)
-        self.cls_conf_sum = np.zeros(self.n_cls_bins, dtype=np.float64)
-        self.cls_label_sum = np.zeros(self.n_cls_bins, dtype=np.float64)
-
-        # Midpoint levels avoid the infinite Gaussian quantiles at exactly 0/1.
+        # Use the middle of each bin (0.05, 0.15, ...), never exactly 0 or 1.
         self.reg_levels = (
             np.arange(self.n_reg_levels, dtype=np.float64) + 0.5
         ) / self.n_reg_levels
         self.reg_below = np.zeros((7, self.n_reg_levels), dtype=np.int64)
         self.reg_count = np.zeros(7, dtype=np.int64)
 
-        self.dim_names = ["x", "y", "z", "h", "w", "l", "yaw"]
+        self.nll_sum = 0.0
+        self.nll_count = 0
 
     @torch.no_grad()
-    def update(self, cls_prob, reg_mean, reg_var, batch_data):
+    def update(self, reg_mean, reg_var, batch_data):
         """
-        cls_prob: [B,A,H,W] posterior/direct predictive object probability
-        reg_mean: [B,7*A,H,W] encoded predictive mean
-        reg_var:  [B,7*A,H,W] encoded predictive marginal variance
+        Add one test batch.
+
+        Parameters
+        ----------
+        reg_mean : Tensor [B, 7*A, H, W]
+            Mean of the encoded box values (same layout as the model's "rm").
+        reg_var : Tensor [B, 7*A, H, W]
+            Variance of the encoded box values (the total variance the method
+            gives: model part + noise part).
+        batch_data : dict
+            The batch. batch_data["ego"]["label_dict"] gives pos_equal_one
+            (which anchors match a ground-truth box) and the encoded targets.
+
+        Only positive anchors are used. So all methods of the same detector are
+        scored on exactly the same anchors, no matter what they detect.
         """
-        label_dict = _get_label_dict(batch_data)
-        pos = label_dict["pos_equal_one"]
-        neg = label_dict.get("neg_equal_one", None)
-
-        anchors = int(cls_prob.shape[1])
-        prob = cls_prob.permute(0, 2, 3, 1).contiguous()
-        pos = _as_bhwa(pos, anchors).to(prob.device)
-
-        if neg is not None:
-            neg = _as_bhwa(neg, anchors).to(prob.device)
-            valid = (pos > 0) | (neg > 0)
-        else:
-            # If no explicit negative mask exists, use all non-positive anchors.
-            valid = torch.ones_like(pos, dtype=torch.bool)
-
-        labels = (pos > 0).to(prob.dtype)
-        p = prob[valid].clamp(0.0, 1.0).detach().cpu().numpy()
-        y = labels[valid].detach().cpu().numpy()
-
-        if p.size:
-            # np.digitize gives 1..bins; map p=1 exactly to final bin.
-            b = np.digitize(p, self.cls_edges[1:-1], right=False)
-            self.cls_count += np.bincount(b, minlength=self.n_cls_bins)
-            self.cls_conf_sum += np.bincount(
-                b, weights=p, minlength=self.n_cls_bins
-            )
-            self.cls_label_sum += np.bincount(
-                b, weights=y, minlength=self.n_cls_bins
-            )
-
-        # Regression calibration is defined only where a positive object target
-        # exists, and independently for every encoded regression dimension.
-        target = _get_reg_targets(label_dict).to(reg_mean.device)
-        mu = _reg_to_bhwa7(reg_mean, anchors)
-        var = _reg_to_bhwa7(reg_var, anchors).clamp_min(self.eps)
-        target = _reg_to_bhwa7(target, anchors)
-
-        pos_mask = (pos > 0)
+        label_dict = batch_data["ego"]["label_dict"]
+        anchors = int(reg_mean.shape[1]) // 7
+        pos = _as_bhwa(label_dict["pos_equal_one"], anchors).to(reg_mean.device)
+        pos_mask = pos > 0
         if not pos_mask.any():
             return
 
-        mu_pos = mu[pos_mask]          # [Npos, 7]
-        var_pos = var[pos_mask]        # [Npos, 7]
-        target_pos = target[pos_mask]  # [Npos, 7]
+        target = _get_reg_targets(label_dict).to(reg_mean.device)
+        mu = _reg_to_bhwa7(reg_mean, anchors)[pos_mask]                # [Npos, 7]
+        var = _reg_to_bhwa7(reg_var, anchors).clamp_min(self.eps)[pos_mask]
+        target = _reg_to_bhwa7(target, anchors)[pos_mask]
 
-        resid = target_pos - mu_pos
-        # Yaw: training regresses sin(pred - gt) (add_sin_difference), so the
-        # predicted variance describes sin(dyaw), not raw dyaw. Use the same
-        # residual here; it also ignores 180-degree heading flips, which the
-        # sin encoding treats as zero error.
+        resid = target - mu
+        # Yaw: training uses sin(pred - gt) (add_sin_difference), so the
+        # predicted variance is the variance of sin(dyaw). Use the same error
+        # here. A 180-degree flip then counts as zero error, as in training.
         resid[:, 6] = torch.sin(resid[:, 6])
-        z = resid / torch.sqrt(var_pos)
-        pit = _normal_cdf(z).clamp(0.0, 1.0).detach().cpu().numpy()
+        resid = resid.double()
+        var = var.double()
 
+        # Regression ECE: PIT values for each box value.
+        pit = _normal_cdf(resid / torch.sqrt(var)).clamp(0.0, 1.0).cpu().numpy()
         for d in range(7):
             vals = pit[:, d]
             vals = vals[np.isfinite(vals)]
             if vals.size == 0:
                 continue
             self.reg_count[d] += vals.size
-            # Empirical P(Y <= F^-1(p)) == empirical P(F(Y) <= p).
+            # Count how many PIT values are below each level.
             self.reg_below[d] += (vals[:, None] <= self.reg_levels[None, :]).sum(axis=0)
 
-    def classification_rows(self):
-        rows = []
-        total = int(self.cls_count.sum())
-        ece = 0.0
-        for i in range(self.n_cls_bins):
-            n = int(self.cls_count[i])
-            if n:
-                mean_conf = self.cls_conf_sum[i] / n
-                empirical = self.cls_label_sum[i] / n
-                gap = abs(empirical - mean_conf)
-                ece += (n / total) * gap
-            else:
-                mean_conf = np.nan
-                empirical = np.nan
-                gap = np.nan
-            rows.append({
-                "bin": i,
-                "lower": self.cls_edges[i],
-                "upper": self.cls_edges[i + 1],
-                "count": n,
-                "mean_predicted_probability": mean_conf,
-                "empirical_probability": empirical,
-                "abs_gap": gap,
-            })
-        return rows, float(ece) if total else float("nan")
+        # NLL: add up the 7 box values, one number per positive anchor.
+        nll = 0.5 * (torch.log(2.0 * math.pi * var) + resid ** 2 / var)
+        nll = nll.sum(dim=1)
+        nll = nll[torch.isfinite(nll)]
+        self.nll_sum += float(nll.sum())
+        self.nll_count += int(nll.numel())
 
-    def regression_rows(self):
-        rows = []
-        dim_eces = {}
-        for d, name in enumerate(self.dim_names):
+    def summary(self):
+        """
+        Final results over all batches given to update().
+
+        Returns
+        -------
+        dict
+            regression_ece : mean over the 7 box values of
+                             mean over levels of |measured(p) - p|  (lower = better)
+            nll            : mean NLL per positive anchor, added up over the
+                             7 box values, in nats                  (lower = better)
+        NaN if no positive anchor was seen.
+        """
+        dim_eces = []
+        for d in range(7):
             n = int(self.reg_count[d])
-            if n == 0:
-                dim_eces[name] = float("nan")
-                continue
-            empirical = self.reg_below[d] / n
-            gaps = np.abs(empirical - self.reg_levels)
-            # The paper compares the calibration curve to y=x. With equally
-            # spaced confidence levels, the discrete mean absolute gap is the
-            # natural marginal ECE summary.
-            dim_eces[name] = float(gaps.mean())
-            for level, emp, gap in zip(self.reg_levels, empirical, gaps):
-                rows.append({
-                    "dimension": name,
-                    "count": n,
-                    "predicted_confidence_level": float(level),
-                    "empirical_confidence_level": float(emp),
-                    "abs_gap": float(gap),
-                })
-        finite = [v for v in dim_eces.values() if np.isfinite(v)]
-        avg = float(np.mean(finite)) if finite else float("nan")
-        return rows, dim_eces, avg
-
-    def save(self, out_dir, method):
-        os.makedirs(out_dir, exist_ok=True)
-        safe = method.lower().replace(" ", "_").replace("-", "_")
-
-        cls_rows, cls_ece = self.classification_rows()
-        reg_rows, reg_eces, reg_avg = self.regression_rows()
-
-        cls_csv = os.path.join(out_dir, f"paper_classification_calibration_{safe}.csv")
-        with open(cls_csv, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(cls_rows[0].keys()))
-            w.writeheader()
-            w.writerows(cls_rows)
-
-        reg_csv = os.path.join(out_dir, f"paper_regression_calibration_{safe}.csv")
-        with open(reg_csv, "w", newline="") as f:
-            fields = ["dimension", "count", "predicted_confidence_level",
-                      "empirical_confidence_level", "abs_gap"]
-            w = csv.DictWriter(f, fieldnames=fields)
-            w.writeheader()
-            w.writerows(reg_rows)
-
-        summary = {
-            "method": method,
-            "classification_ece": cls_ece,
-            "classification_samples": int(self.cls_count.sum()),
-            "regression_ece_per_dimension": reg_eces,
-            "mean_regression_ece": reg_avg,
-            "regression_samples_per_dimension": {
-                name: int(self.reg_count[i]) for i, name in enumerate(self.dim_names)
-            },
-            "regression_definition":
-                "Marginal Gaussian calibration in encoded OpenCOOD target space; "
-                "empirical P(Y <= F^-1(p)) compared with p.",
-            "classification_definition":
-                "Dense object/background probability calibration using "
-                "pos_equal_one/neg_equal_one labels; no 2 m or IoU threshold.",
-        }
-        summary_json = os.path.join(out_dir, f"paper_ece_summary_{safe}.json")
-        with open(summary_json, "w") as f:
-            json.dump(summary, f, indent=2)
-
-        print(f"[Paper ECE] {method}: classification ECE = {cls_ece:.6f}")
-        print(f"[Paper ECE] {method}: regression ECE per dim = {reg_eces}")
-        print(f"[Paper ECE] {method}: mean regression ECE = {reg_avg:.6f}")
-        print(f"[Paper ECE] Saved: {cls_csv}")
-        print(f"[Paper ECE] Saved: {reg_csv}")
-        print(f"[Paper ECE] Saved: {summary_json}")
-        return summary
+            if n:
+                empirical = self.reg_below[d] / n
+                dim_eces.append(float(np.abs(empirical - self.reg_levels).mean()))
+        reg_ece = float(np.mean(dim_eces)) if dim_eces else float("nan")
+        nll = self.nll_sum / self.nll_count if self.nll_count else float("nan")
+        return {"regression_ece": reg_ece, "nll": float(nll)}

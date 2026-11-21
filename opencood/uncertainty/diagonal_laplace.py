@@ -1,63 +1,101 @@
+"""
+Diagonal Laplace approximation for OpenCOOD 3D detectors.
+
+The idea in short
+-----------------
+After training we have ONE set of weights, called theta_MAP. The Laplace
+approximation says: the "good" weights lie in a small Gaussian cloud around
+theta_MAP. We use a diagonal Gaussian, so every weight gets its own
+standard deviation (std):
+
+    weight_i ~ N(theta_MAP_i, sigma_i^2),   sigma_i^2 = alpha / (F_i + P0)
+
+    F_i    how strongly the training loss reacts to weight i ("curvature").
+           Large F_i -> the data fixes this weight well -> small sigma_i.
+           F is summed over all training frames.
+    P0     prior precision. It keeps sigma_i finite when F_i is ~0.
+           We choose it from the training data (optimize_prior_precision).
+    alpha  scales all variances. 1 = normal Laplace, 0 = no uncertainty.
+
+If we draw weights from this cloud and run the detector, the outputs change
+a little. How much they change is the epistemic (model) uncertainty.
+
+Which weights get a std ("scope")
+---------------------------------
+    "heads" : only the two last layers, cls_head and reg_head
+              ("last layer" in the thesis tables).
+    "full"  : all weights of the network. BatchNorm is always left out.
+
+How F is computed
+-----------------
+    fit_ggn_diag             exact formula, only for "heads".
+    fit_sampled_fisher_diag  random estimate, works for any scope.
+Both treat the class score as a Bernoulli (yes / no) output and the 7 box
+values of positive anchors as Gaussian outputs.
+
+The laplace-torch library is used to store the posterior and to draw
+weight samples (see set_posterior).
+
+How to use it (see tools/compute_laplace.py and tools/inference_laplace.py)
+---------------------------------------------------------------------------
+    lap = DiagonalLaplace(model, param_scope="heads")
+    lap.fit_ggn_diag(train_loader, to_device)     # once, on OPV2V train
+    lap.save("laplace_curvature.pth")
+    ...
+    lap.load("laplace_curvature.pth")
+    p0 = lap.optimize_prior_precision(alpha=1.0)
+    lap.set_posterior(alpha=1.0, prior_precision=p0)
+    out = lap.predict_raw(ego_data, T=10)         # T runs with random weights
+
+Tensor shapes used in this file
+-------------------------------
+    psm : [B, A, H, W]   class score (logit) of each anchor.
+                         B = batch, A = anchors per BEV cell, H x W = BEV grid.
+    rm  : [B, 7A, H, W]  box values of each anchor. Channel = a * 7 + d,
+                         d = 0..6 is [x, y, z, h, w, l, yaw] (encoded).
+"""
 import torch
 import torch.nn as nn
 from torch.nn.utils import vector_to_parameters
 
-try:
-    from laplace import Laplace as TorchLaplace
-except ImportError:  # handled with an actionable error when posterior is built
-    TorchLaplace = None
+from laplace import Laplace as TorchLaplace
 
 
-# Named parameter scopes (module-name prefixes). BatchNorm parameters are
-# never included. "last_module" = the last block before the heads + heads,
-# the "last-module" setting of Yun & Liu, CoRL 2022; which block that is
-# depends on the architecture (see last_module_prefixes).
+# Named scopes. Each scope is a list of module names; a weight is selected
+# when its name starts with one of them. BatchNorm weights are never used.
+#   heads: only cls_head and reg_head (the last layer)
+#   full : every weight (backbone, fusion, heads)
 SCOPES = {
     "heads": ("cls_head", "reg_head"),
-    "last_module": ("shrink_conv", "cls_head", "reg_head"),
     "full": "full",
 }
 
-
-def last_module_prefixes(model):
-    """
-    Module prefixes of the "last module" scope for a given detector.
-
-    - Fusion block with trainable weights between shrink_conv and the heads
-      (CoBEVT: FAX swap attention; also V2VNet, V2X-ViT): that fusion block +
-      heads — it is the last block before the heads.
-    - shrink_conv models whose fusion has no weights (F-Cooper: max fusion):
-      shrink_conv + heads (unchanged F-Cooper definition).
-    - AttFuse (AttBEVBackbone: attention fusion inside the backbone at every
-      scale): the upsampling deblocks after the fusion, which feed the heads.
-    Other models: pass the modules explicitly (scope_modules).
-    """
-    fusion = getattr(model, "fusion_net", None)
-    if fusion is not None and any(True for _ in fusion.parameters()):
-        return ("fusion_net", "cls_head", "reg_head")
-    if getattr(model, "shrink_flag", False):
-        return SCOPES["last_module"]
-    backbone = getattr(model, "backbone", None)
-    if hasattr(backbone, "deblocks") and hasattr(backbone, "fuse_modules"):
-        return ("backbone.deblocks", "cls_head", "reg_head")
-    raise ValueError(
-        f"No 'last_module' definition for {type(model).__name__}; "
-        "pass the module prefixes with --scope_modules."
-    )
-
-
+# resolve_scope() also allows a custom list of modules
+# (e.g. "shrink_conv,cls_head,reg_head").
 def resolve_scope(model, param_scope, scope_modules=None):
     """
-    Module prefixes (tuple) or "full" for a scope name.
-    scope_modules (comma-separated string or sequence of prefixes) overrides
-    the named scope, e.g. "backbone.deblocks,backbone.fuse_modules,cls_head,reg_head".
+    Turn a scope name into the list of module names it selects.
+
+    Parameters
+    ----------
+    model : nn.Module
+        The detector. Not used now; kept for custom scopes.
+    param_scope : str or tuple of str
+        "heads", "full", or a tuple of module names.
+    scope_modules : str or list of str, optional
+        Module names separated by commas, e.g. "shrink_conv,cls_head,reg_head".
+        If given, it is used instead of param_scope.
+
+    Returns
+    -------
+    tuple of str, or "full"
+        A weight is selected when its name starts with "<module name>.".
+        "full" selects every weight.
     """
     if scope_modules:
         if isinstance(scope_modules, str):
             scope_modules = [s.strip() for s in scope_modules.split(",") if s.strip()]
         return tuple(scope_modules)
-    if param_scope == "last_module":
-        return last_module_prefixes(model)
     if isinstance(param_scope, str) and param_scope in SCOPES:
         return SCOPES[param_scope]
     return param_scope
@@ -65,24 +103,37 @@ def resolve_scope(model, param_scope, scope_modules=None):
 
 class DiagonalLaplace:
     """
-    Model-agnostic diagonal Laplace approximation for OpenCOOD detectors.
+    Gives a trained OpenCOOD detector a diagonal Laplace posterior over its
+    weights, and runs the detector with random weights from it.
 
-    Assumptions
-    -----------
-    Model output contains:
-        output_dict["psm"] : classification logits
-        output_dict["rm"]  : encoded box regression
-
-    Typical workflow
-    ----------------
-    1. Load trained MAP model.
-    2. Construct DiagonalLaplace(model).
-    3. fit_empirical_diag(...) on TRAINING data.
-    4. save Fisher/MAP parameters.
+    Steps
+    -----
+    1. Load the trained model.
+    2. Create DiagonalLaplace(model).
+    3. Compute F on TRAINING data: fit_ggn_diag(...) for "heads",
+       fit_sampled_fisher_diag(...) for any scope.
+    4. save(...).
     5. set_posterior(alpha, prior_precision).
-    6. Perform MC inference.
+    6. Run inference with random weights.
 
-    No optimizer.step() is ever called.
+    The model is never trained here (no optimizer step).
+
+    Main attributes
+    ---------------
+    model           the detector. Only the selected weights have
+                    requires_grad=True; all others are frozen.
+    param_names     names of the selected weights, in a fixed order. Every
+                    flat vector (F, std, weight sample) uses this order.
+    theta_map       {name: tensor} copy of the trained weights.
+    fisher_diag     {name: tensor} curvature F, same shapes as the weights.
+    sigma           {name: tensor} posterior std sqrt(alpha / (F + P0)).
+    alpha           scale of all variances.
+    prior_precision P0: one number, or {module name: P0}.
+    n_data          number of training frames that F is summed over.
+    noise_var       [7] noise variance of the box values
+                    [x, y, z, h, w, l, sin(dyaw)], measured on training data.
+                    At test time it is added as the aleatoric (data) part
+                    for models that have no variance head.
     """
 
     def __init__(
@@ -92,16 +143,32 @@ class DiagonalLaplace:
         device="cuda",
         scope_modules=None,
     ):
+        """
+        Choose the weights that get a std and make empty storage for F.
+
+        Parameters
+        ----------
+        model : nn.Module
+            The trained detector.
+        param_scope : str or tuple
+            "heads", "full" or a tuple of module names (see resolve_scope).
+        device : str
+            Where the model and all tensors live, e.g. "cuda".
+        scope_modules : str, optional
+            Module names separated by commas; used instead of param_scope.
+        """
         self.model = model.to(device)
         self.device = device
         self.model.eval()
 
         param_scope = resolve_scope(self.model, param_scope, scope_modules)
 
-        # Freeze everything first.
+        # First switch off gradients for ALL weights. Below we switch them on
+        # again only for the selected weights.
         for p in self.model.parameters():
             p.requires_grad_(False)
 
+        # Names of all BatchNorm weights (these are never selected).
         bn_params = {
             f"{mod_name}.{p_name}"
             for mod_name, mod in self.model.named_modules()
@@ -109,6 +176,7 @@ class DiagonalLaplace:
             for p_name, _ in mod.named_parameters(recurse=False)
         }
 
+        # Go through every weight and decide if it is selected.
         self.param_names = []
 
         for name, p in self.model.named_parameters():
@@ -131,174 +199,40 @@ class DiagonalLaplace:
                 f"No parameters matched param_scope={param_scope}"
             )
 
+        # Print the selected weights.
         print("\n[Laplace] Selected parameters:")
 
         for name in self.param_names:
             print("   ", name)
 
+        # Keep a copy of the trained weights. Sampling changes the model weights,
+        # and this copy is used to put them back.
         self.theta_map = {
             name: p.detach().clone()
             for name, p in self.model.named_parameters()
             if name in self.param_names
         }
 
+        # Space for the curvature F: one zero tensor per selected weight.
         self.fisher_diag = {
             name: torch.zeros_like(p)
             for name, p in self.model.named_parameters()
             if name in self.param_names
         }
 
+        # Posterior settings; they are set later by set_posterior().
         self.sigma = None
         self.alpha = None
         self.prior_precision = None
         self._torch_laplace = None
 
-        # Number of training examples the curvature is summed over, and the
-        # homoscedastic observation noise per regression dimension
-        # [x, y, z, h, w, l, sin(dyaw)] estimated from MAP training residuals.
+        # n_data: number of training frames F is summed over.
+        # noise_var: noise variance of the 7 box values, from training data.
         self.n_data = None
         self.noise_var = None
 
     # ---------------------------------------------------------
-    # Fisher / curvature approximation
-    # ---------------------------------------------------------
-
-    def fit_empirical_diag(
-        self,
-        train_loader,
-        criterion,
-        to_device_fn,
-        max_batches=None,
-        n_data=None
-    ):
-        """
-        Empirical-Fisher diagonal curvature evaluated at theta_MAP:
-
-            F = sum_i (dL_i / dtheta)^2      over all N training examples
-
-        The Laplace posterior precision is F + prior_precision, so F must be
-        the SUM of PER-EXAMPLE squared gradients. The loader must therefore
-        use batch_size=1. If only a subset of the data is processed
-        (max_batches), the sum is extrapolated to n_data examples.
-
-        The same pass also estimates the homoscedastic regression noise
-        (mean squared MAP residual on positive anchors, yaw as sin(dyaw)),
-        which is the aleatoric part of the predictive variance for a model
-        without its own variance head.
-
-        NOTE:
-        For OpenCOOD's PointPillarLoss this uses gradients of the
-        detector training objective (focal classification + regression
-        loss). Therefore this should be described as a practical
-        empirical diagonal curvature approximation rather than an
-        exact Fisher of a fully specified likelihood.
-        """
-
-        if getattr(train_loader, "batch_size", 1) != 1:
-            raise ValueError(
-                "fit_empirical_diag needs per-example gradients: "
-                "use a DataLoader with batch_size=1."
-            )
-
-        print("\n[Laplace] Computing diagonal curvature...")
-
-        self.model.eval()
-
-        # reset
-        for name in self.fisher_diag:
-            self.fisher_diag[name].zero_()
-
-        resid_sq_sum = torch.zeros(7, device=self.device, dtype=torch.float64)
-        resid_count = 0
-
-        n_batches = 0
-
-        for batch_idx, batch_data in enumerate(train_loader):
-
-            if (
-                max_batches is not None
-                and batch_idx >= max_batches
-            ):
-                break
-
-            batch_data = to_device_fn(batch_data)
-
-            ego_data = batch_data["ego"]
-
-            self.model.zero_grad(set_to_none=True)
-
-            output_dict = self.model(ego_data)
-
-            loss = criterion(
-                output_dict,
-                ego_data["label_dict"]
-            )
-
-            loss.backward()
-
-            with torch.no_grad():
-
-                for name, p in self.model.named_parameters():
-
-                    if (
-                        name in self.fisher_diag
-                        and p.grad is not None
-                    ):
-                        self.fisher_diag[name].add_(
-                            p.grad.detach().pow(2)
-                        )
-
-                # MAP residuals on positive anchors -> observation noise
-                label_dict = ego_data["label_dict"]
-                rm = output_dict["rm"].permute(0, 2, 3, 1).reshape(-1, 7)
-                targets = label_dict["targets"].reshape(-1, 7)
-                pos = label_dict["pos_equal_one"].reshape(-1) > 0
-                if pos.any():
-                    resid = rm[pos] - targets[pos]
-                    resid[:, 6] = torch.sin(resid[:, 6])
-                    resid = resid[torch.isfinite(resid).all(dim=1)]
-                    resid_sq_sum += resid.double().pow(2).sum(dim=0)
-                    resid_count += resid.shape[0]
-
-            n_batches += 1
-
-            if n_batches % 500 == 0:
-                print(
-                    f"[Laplace] batch={n_batches}, "
-                    f"loss={loss.item():.6f}"
-                )
-
-        if n_batches == 0:
-            raise RuntimeError(
-                "No batches were processed while computing Fisher."
-            )
-
-        # Sum over the training set (extrapolated if only a subset was used)
-        self.n_data = int(n_data) if n_data is not None else n_batches
-        scale = self.n_data / n_batches
-        for name in self.fisher_diag:
-            self.fisher_diag[name].mul_(scale)
-
-        if resid_count > 0:
-            self.noise_var = (resid_sq_sum / resid_count).float()
-        else:
-            self.noise_var = None
-
-        print(
-            f"\n[Laplace] Curvature summed over {n_batches} examples "
-            f"(scaled to n_data={self.n_data})."
-        )
-        if self.noise_var is not None:
-            print(
-                "[Laplace] Observation noise variance "
-                "[x,y,z,h,w,l,sin(yaw)]:",
-                [round(v, 6) for v in self.noise_var.tolist()]
-            )
-
-        self.print_fisher_statistics()
-
-    # ---------------------------------------------------------
-    # GGN curvature for the (linear, 1x1-conv) detection heads
+    # Exact curvature (GGN) for the two last layers (1x1 convolutions)
     # ---------------------------------------------------------
 
     @torch.no_grad()
@@ -312,28 +246,49 @@ class DiagonalLaplace:
         logvar_max=7.0,
     ):
         """
-        Exact diagonal generalized Gauss-Newton (GGN) curvature J^T Lambda J
-        for the cls_head / reg_head 1x1 convolutions, summed over the
-        training set at theta_MAP.
+        Compute the exact diagonal curvature F (the "GGN") of cls_head and
+        reg_head, summed over the training set.
 
-        For a 1x1 conv the output is linear in the weights, so for output
+        Why it is exact and cheap: cls_head and reg_head are 1x1 convolutions,
+        so each output is just  weight * input feature + bias.  Then for output
         channel o and input channel c
 
-            GGN[o, c] = sum_n sum_(h,w) Lambda_o(n,h,w) * x_c(n,h,w)^2
-            GGN_bias[o] = sum_n sum_(h,w) Lambda_o(n,h,w)
+            F[o, c]     = sum over frames and BEV cells of  L_o * x_c^2
+            F_bias[o]   = sum over frames and BEV cells of  L_o
 
-        Likelihoods
-          classification: Bernoulli (sigmoid), Lambda = p (1 - p), on anchors
-                          labelled positive or negative (ignored anchors skipped)
-          regression:     Gaussian on positive anchors, Lambda = 1 / sigma^2,
-                          sigma^2 = exp(rm_logvar) for variance-network models,
-                          otherwise the homoscedastic training noise per dim.
+        x_c is the input feature of the head. L_o says how sharp the loss is for
+        that output:
+            class score: L = p * (1 - p), p = sigmoid(score). Used on positive and
+                         negative anchors; "ignored" anchors are skipped.
+            box values : L = 1 / sigma^2, only on positive anchors. sigma^2 is the
+                         predicted variance (variance-network models) or the
+                         training noise noise_var (other models).
 
-        Unlike the empirical Fisher of the focal loss (whose gradients vanish
-        at the MAP for the many easy anchors), the GGN reflects how sensitive
-        the outputs are to the weights. Recommended by Daxberger et al.,
-        "Laplace Redux", NeurIPS 2021.
+        We do not use the plain gradient of the focal loss: at the trained
+        weights it is almost zero for the many easy anchors, so it would say
+        "no uncertainty". The GGN does not have this problem
+        (Daxberger et al., "Laplace Redux", NeurIPS 2021).
+
+        Parameters
+        ----------
+        train_loader : DataLoader
+            OPV2V training data. Any batch size works.
+        to_device_fn : callable
+            Moves a batch to self.device.
+        max_batches : int, optional
+            Stop early after this many batches (for quick tests).
+        n_data : int, optional
+            Size of the full training set. If only part of it was used, F is
+            scaled by n_data / n_batches. Default: number of used batches.
+        logvar_min, logvar_max : float
+            Limits for the predicted log-variance; same as in training.
+
+        Result
+        ------
+        Fills self.fisher_diag, self.noise_var and self.n_data, and sets
+        self.curvature_type = "ggn".
         """
+        # Check that the heads are really 1x1 convolutions (needed for the formula).
         head_names = {"cls_head", "reg_head"}
         modules = dict(self.model.named_modules())
         for h in head_names:
@@ -346,6 +301,9 @@ class DiagonalLaplace:
             if name.split(".")[0] not in head_names:
                 raise ValueError("fit_ggn_diag supports param_scope='heads' only")
 
+        # Save the input feature map of each head during the forward pass.
+        # For a 1x1 convolution this input is all we need for the formula,
+        # so no backward pass is needed.
         feats = {}
         hooks = [
             modules[h].register_forward_hook(
@@ -357,14 +315,17 @@ class DiagonalLaplace:
         print("\n[Laplace] Computing diagonal GGN curvature...")
         self.model.eval()
 
+        # Running sums in float64 (we add up a very large number of anchors).
+        # cls_w: [A, C]   cls_b: [A]   reg_w: [7A, C]   reg_b: [7A]
         cls_w = torch.zeros_like(self.fisher_diag["cls_head.weight"]).squeeze(-1).squeeze(-1).double()
         cls_b = torch.zeros(cls_w.shape[0], device=self.device, dtype=torch.float64)
         reg_w = torch.zeros_like(self.fisher_diag["reg_head.weight"]).squeeze(-1).squeeze(-1).double()
         reg_b = torch.zeros(reg_w.shape[0], device=self.device, dtype=torch.float64)
 
+        # Sum of squared errors per box value, used to get noise_var.
         resid_sq_sum = torch.zeros(7, device=self.device, dtype=torch.float64)
         resid_count = 0
-        heteroscedastic = None
+        heteroscedastic = None   # True if the model predicts its own variance
         n_batches = 0
 
         try:
@@ -382,16 +343,22 @@ class DiagonalLaplace:
                 x2_cls = feats["cls_head"].double().pow(2)   # [B, C, H, W]
                 x2_reg = feats["reg_head"].double().pow(2)
 
+                # Anchor labels come as [B, H, W, A]; change them to [B, A, H, W].
+                # pos = anchor matches a ground-truth box, neg = background,
+                # neither = ignored.
                 pos = label_dict["pos_equal_one"].reshape(B, H, W, A).permute(0, 3, 1, 2) > 0
                 neg = label_dict["neg_equal_one"].reshape(B, H, W, A).permute(0, 3, 1, 2) > 0
 
-                # ---- classification: Bernoulli GGN ----
+                # ---- class score ----
+                # L = p (1 - p). Add L * x^2 over the batch and all BEV cells.
                 p = torch.sigmoid(psm).double()
                 lam_cls = p * (1 - p) * (pos | neg).double()          # [B, A, H, W]
                 cls_w += torch.einsum("bahw,bchw->ac", lam_cls, x2_cls)
                 cls_b += lam_cls.sum(dim=(0, 2, 3))
 
-                # ---- regression: Gaussian GGN on positives ----
+                # ---- box values (positive anchors only) ----
+                # L = 1 / sigma^2. Each anchor has 7 channels in a row, so the
+                # positive mask is repeated 7 times.
                 pos_o = pos.repeat_interleave(7, dim=1).double()      # [B, 7A, H, W]
                 if "rm_logvar" in out:
                     heteroscedastic = True
@@ -405,7 +372,9 @@ class DiagonalLaplace:
                 reg_w += torch.einsum("bohw,bchw->oc", lam_reg, x2_reg)
                 reg_b += lam_reg.sum(dim=(0, 2, 3))
 
-                # ---- MAP residuals -> homoscedastic observation noise ----
+                # ---- errors of the trained model -> noise_var ----
+                # Error = prediction - target on positive anchors. For yaw we use
+                # sin(error), the same as the training loss.
                 rm_flat = rm.permute(0, 2, 3, 1).reshape(-1, 7)
                 tgt = label_dict["targets"].reshape(-1, 7)
                 pmask = label_dict["pos_equal_one"].reshape(-1) > 0
@@ -426,14 +395,19 @@ class DiagonalLaplace:
         if n_batches == 0:
             raise RuntimeError("No batches were processed while computing GGN.")
 
+        # noise_var[d] = mean squared error of box value d.
         self.noise_var = (resid_sq_sum / max(resid_count, 1)).float()
         if not heteroscedastic:
+            # Models without a variance head: L = 1 / noise_var[d] is the same for
+            # every anchor, so it is applied here, once, per channel.
             inv_noise = (1.0 / self.noise_var.double().clamp_min(1e-8))
             n_anchor = reg_w.shape[0] // 7
             inv_noise = inv_noise.repeat(n_anchor)            # channel = a*7 + d
             reg_w *= inv_noise[:, None]
             reg_b *= inv_noise
 
+        # F is a SUM over the training set. If only part of the set was used,
+        # scale it up. Then give each tensor its weight shape back.
         self.n_data = int(n_data) if n_data is not None else n_batches
         scale = self.n_data / n_batches
         shapes = {n: self.fisher_diag[n].shape for n in self.fisher_diag}
@@ -457,14 +431,23 @@ class DiagonalLaplace:
         self.print_fisher_statistics()
 
     # ---------------------------------------------------------
-    # Sampled (Monte Carlo) diagonal Fisher for any parameter scope
+    # Random ("sampled") Fisher estimate, for any scope
     # ---------------------------------------------------------
 
     def _estimate_noise_var(self, dataset, collate_fn, to_device_fn,
                             n_frames, seed=0):
-        """Homoscedastic regression noise per encoded dim (sin for yaw):
-        mean squared MAP residual on positive anchors of a random subset of
-        training frames."""
+        """
+        Measure the noise variance of the 7 box values on training data.
+
+        It is the mean squared error of the trained model on positive anchors,
+        using n_frames random training frames (yaw: sin of the error).
+        fit_sampled_fisher_diag needs this number BEFORE its main loop.
+
+        Returns
+        -------
+        torch.Tensor [7]
+            Variance of [x, y, z, h, w, l, sin(dyaw)] (encoded values).
+        """
         g = torch.Generator().manual_seed(seed)
         idx = torch.randperm(len(dataset), generator=g)[:n_frames].tolist()
         loader = torch.utils.data.DataLoader(
@@ -501,25 +484,49 @@ class DiagonalLaplace:
         seed=0,
     ):
         """
-        Diagonal Fisher by Monte Carlo label sampling ("standard Fisher" of
-        Yun & Liu, CoRL 2022), for ANY parameter scope:
+        Estimate the diagonal curvature F for ANY scope by random sampling
+        (the "standard Fisher" of Yun & Liu, CoRL 2022).
 
-            F = sum_n E_{y ~ p(y | x_n, theta_MAP)} [ (d log p(y | x_n) / d theta)^2 ]
+        For each training frame:
+          1. run the model,
+          2. draw fake labels from the model's own prediction
+             (class: Bernoulli(p); box: Gaussian around the prediction),
+          3. compute the loss for these fake labels and its gradient,
+          4. add gradient^2 to F.
 
-        with the same likelihood as fit_ggn_diag:
-          classification: Bernoulli(sigmoid(logit)) on anchors labelled
-                          positive or negative (ignored anchors skipped);
-          regression:     Gaussian N(rm, sigma^2) on positive anchors,
-                          sigma^2 = exp(rm_logvar) for variance-network models,
-                          otherwise the homoscedastic training noise per dim.
+        Same likelihood as fit_ggn_diag: Bernoulli for the class score on positive
+        and negative anchors, Gaussian for the box values on positive anchors
+        (variance = predicted variance, or noise_var).
 
-        Labels are drawn from the model, so the residual (p - y) or
-        (rm - y) / sigma^2 has zero mean and is independent across anchors.
-        Hence one squared per-frame gradient is an UNBIASED estimate of the
-        exact diagonal GGN sum_anchors Lambda (d f / d theta)^2: the cross
-        terms between anchors vanish in expectation. Unlike the empirical
-        Fisher of the focal loss, it does not collapse at the MAP.
-        Cost: one forward and n_samples backward passes per frame.
+        Why this works: because the labels come from the model, on average the
+        squared gradient equals the exact curvature (GGN). So the estimate is
+        unbiased. It also does not drop to zero at the trained weights, unlike the
+        plain gradient of the training loss.
+        Cost: one forward pass and n_samples backward passes per frame.
+
+        Parameters
+        ----------
+        train_loader : DataLoader
+            Training data with batch_size=1 (one gradient per frame).
+        to_device_fn : callable
+            Moves a batch to self.device.
+        max_batches : int, optional
+            Stop early after this many frames.
+        n_data : int, optional
+            Size of the full training set (to scale F if only part was used).
+        n_samples : int
+            Fake labels per frame. The thesis uses 1.
+        noise_frames : int
+            Frames used to measure noise_var first.
+        logvar_min, logvar_max : float
+            Limits for the predicted log-variance.
+        seed : int
+            Random seed.
+
+        Result
+        ------
+        Fills self.fisher_diag, self.noise_var and self.n_data, and sets
+        self.curvature_type = "sampled_fisher(T=...)".
         """
         if getattr(train_loader, "batch_size", 1) != 1:
             raise ValueError("fit_sampled_fisher_diag needs batch_size=1.")
@@ -527,7 +534,7 @@ class DiagonalLaplace:
         self.model.eval()
         gen = torch.Generator(device=self.device).manual_seed(seed)
 
-        # Regression noise is needed before sampling (baseline models).
+        # We need the noise variance before sampling fake box labels.
         noise_var = self._estimate_noise_var(
             train_loader.dataset, train_loader.collate_fn, to_device_fn,
             noise_frames, seed=seed)
@@ -562,6 +569,8 @@ class DiagonalLaplace:
             cls_mask = (pos | neg).float()
             pos_o = pos.repeat_interleave(7, dim=1)           # [1, 7A, H, W]
 
+            # Variance of the box values: predicted per anchor (variance-network
+            # models) or the same noise_var for every anchor (other models).
             if "rm_logvar" in out:
                 heteroscedastic = True
                 var = torch.exp(
@@ -571,9 +580,10 @@ class DiagonalLaplace:
                 var = noise_var.repeat(A).view(1, -1, 1, 1).expand_as(rm)
 
             prob = torch.sigmoid(psm.detach())
-            rm_pos = rm[pos_o]
+            rm_pos = rm[pos_o]            # regression outputs on positives (keeps graph)
             std_pos = var[pos_o].sqrt()
 
+            # For each fake label: draw it, compute its loss, square the gradient.
             for t in range(n_samples):
                 y_cls = torch.bernoulli(prob, generator=gen)
                 y_reg = rm_pos.detach() + std_pos * torch.randn(
@@ -607,8 +617,8 @@ class DiagonalLaplace:
         if n_batches == 0:
             raise RuntimeError("No batches were processed.")
 
-        # Stored noise (used for the aleatoric term at inference) comes from
-        # all processed frames; the curvature used the pre-pass estimate.
+        # The saved noise_var (used at test time) comes from all frames of this
+        # loop; the quick estimate above was only used for the fake labels.
         self.noise_var = (resid_sq_sum / max(resid_count, 1)).float()
         self.n_data = int(n_data) if n_data is not None else n_batches
         scale = self.n_data / n_batches
@@ -627,6 +637,8 @@ class DiagonalLaplace:
     # ---------------------------------------------------------
 
     def print_fisher_statistics(self):
+        """Print min / median / mean / max of F for each weight tensor
+        (quick check that F is not all zeros)."""
 
         print("\n========== Fisher statistics ==========")
 
@@ -643,12 +655,12 @@ class DiagonalLaplace:
         print("=======================================\n")
 
     # ---------------------------------------------------------
-    # Prior precision by marginal likelihood (empirical Bayes)
+    # Choose the prior precision P0 from the training data
     # ---------------------------------------------------------
 
     def module_groups(self):
-        """Parameter names grouped by the module that owns them
-        (e.g. 'reg_head' -> [reg_head.weight, reg_head.bias])."""
+        """Weight names grouped by their module,
+        e.g. 'reg_head' -> [reg_head.weight, reg_head.bias]."""
         groups = {}
         for name in self.param_names:
             groups.setdefault(name.rsplit(".", 1)[0], []).append(name)
@@ -657,16 +669,14 @@ class DiagonalLaplace:
     @torch.no_grad()
     def optimize_prior_precision(self, alpha=1.0, grid=None, per_module=True):
         """
-        Prior precision by maximising the Laplace log marginal likelihood.
+        Choose the prior precision P0 so that the "marginal likelihood" (how well
+        the model explains the training data) is highest.
 
-        per_module=True (default): one P0 per module (layer-wise prior,
-        Laplace Redux). The objective is a sum over parameters, so it
-        separates by module and each module's P0 is optimised on its own.
-        Needed when the scope mixes modules of very different size and weight
-        scale (e.g. shrink_conv with 1.5M weights and heads with 4k).
-        Returns a dict {module: P0}; with a single module this equals the
-        scalar result.
-        per_module=False: one scalar P0 for all selected parameters.
+        per_module=True (default): one P0 for each module (layer). This is needed
+        when the scope has modules of very different size, e.g. a layer with 1.5M
+        weights and a head with 4k weights. Each module is solved on its own.
+        Returns {module name: P0}.
+        per_module=False: one P0 for all selected weights. Returns a number.
         """
         if per_module:
             result = {}
@@ -684,15 +694,30 @@ class DiagonalLaplace:
     @torch.no_grad()
     def _optimize_prior_group(self, names, alpha=1.0, grid=None):
         """
-        Pick a scalar prior precision P0 by maximising the Laplace log
-        marginal likelihood. For a diagonal posterior with H = F / alpha and
-        prior precision P0 / alpha (the parameterisation of set_posterior),
-        the terms that depend on P0 are
+        Find the best single P0 for the given weights.
 
-            -0.5 * (P0 / alpha) * ||theta_MAP||^2
+        The part of the log marginal likelihood that depends on P0 is
+
+            -0.5 * (P0 / alpha) * sum(theta_MAP^2)
             +0.5 * sum_i log( P0 / (F_i + P0) )
 
-        This uses only training data, so no test data is involved.
+        We try 561 values of P0 between 1e-6 and 1e8 (log spaced) and keep the
+        best one. This is fast because the formula is a simple sum.
+        Only training data (through F) is used, never test data.
+
+        Parameters
+        ----------
+        names : list of str
+            Weights that share this P0.
+        alpha : float
+            Same alpha as later given to set_posterior.
+        grid : torch.Tensor, optional
+            Values of P0 to try.
+
+        Returns
+        -------
+        float
+            The best P0.
         """
         F = torch.cat([
             self.fisher_diag[name].reshape(-1).double()
@@ -723,19 +748,28 @@ class DiagonalLaplace:
         alpha=0.01,
         prior_precision=1.0
     ):
-        """Construct the diagonal Gaussian posterior with ``laplace-torch``.
+        """
+        Build the posterior: std of every selected weight, using laplace-torch.
 
-        OpenCOOD uses a detector-specific focal + box-regression objective, which is
-        not one of laplace-torch's built-in likelihoods. Curvature is therefore
-        accumulated in :meth:`fit_empirical_diag` with the native OpenCOOD loss.
-        This method hands that diagonal curvature to laplace-torch, which owns the
-        posterior precision/covariance and parameter sampling.
+        laplace-torch cannot compute F for our detection loss, so F comes from
+        fit_ggn_diag or fit_sampled_fisher_diag. We give F to laplace-torch,
+        and laplace-torch computes the std and draws weight samples.
 
-        To preserve the historical thesis parameterization exactly,
+        We want  variance = alpha / (F + prior_precision).
+        laplace-torch computes 1 / (H + P0), so we pass H = F / alpha and
+        P0 = prior_precision / alpha.
 
-            variance = alpha / (F + prior_precision),
+        Parameters
+        ----------
+        alpha : float
+            Scale of all variances. 0 means no uncertainty (sigma = 0).
+        prior_precision : float or dict
+            One P0, or {module name: P0} from optimize_prior_precision.
 
-        we store H = F / alpha and P0 = prior_precision / alpha in laplace-torch.
+        Result
+        ------
+        Sets self.alpha, self.prior_precision, self.sigma and the laplace-torch
+        object used by sample_weights().
         """
         if alpha < 0:
             raise ValueError("alpha must be >= 0.")
@@ -752,7 +786,7 @@ class DiagonalLaplace:
 
         self.alpha = float(alpha)
         if isinstance(prior_precision, dict):
-            # per-module prior -> per-parameter prior vector
+            # One P0 per module -> one P0 value per weight
             owner = {n: m for m, ns in self.module_groups().items() for n in ns}
             missing = set(owner.values()) - set(prior_precision)
             if missing:
@@ -769,7 +803,7 @@ class DiagonalLaplace:
             self.prior_precision = float(prior_precision)
             prior_vec = self.prior_precision
 
-        # alpha=0 is the deterministic MAP baseline retained for compatibility.
+        # alpha = 0: no uncertainty, the model keeps its trained weights.
         if self.alpha == 0:
             self._torch_laplace = None
             self.sigma = {
@@ -782,9 +816,8 @@ class DiagonalLaplace:
             )
             return
 
-        # Only the selected parameters require gradients (set in __init__).
-        # DiagLaplace therefore builds its posterior over exactly this
-        # parameter set.
+        # Only the selected weights have requires_grad=True (see __init__), so
+        # laplace-torch uses exactly these weights.
         la = TorchLaplace(
             self.model,
             likelihood="regression",
@@ -810,10 +843,9 @@ class DiagonalLaplace:
                 f"{la.n_params} parameters."
             )
 
-        # Inject the detector-loss curvature.
-        # Standard la.fit(loader) cannot be used here because OpenCOOD
-        # batches/targets and its joint detection loss are not a built-in
-        # laplace-torch likelihood. Posterior algebra below is laplace-torch.
+        # Give our own curvature to laplace-torch. We cannot use la.fit(loader),
+        # because laplace-torch does not know OpenCOOD batches or our detection
+        # loss. The posterior math after this is done by laplace-torch.
         la.H = fisher_vec / self.alpha
         la.mean = theta_vec
         la.n_data = 1
@@ -822,6 +854,9 @@ class DiagonalLaplace:
 
         self._torch_laplace = la
 
+        # posterior_scale = 1 / sqrt(H + P0) = sqrt(alpha / (F + P0)).
+        # Cut the long vector back into one tensor per weight
+        # (in the order of self.param_names).
         posterior_std_vec = la.posterior_scale.detach()
 
         self.sigma = {}
@@ -853,6 +888,8 @@ class DiagonalLaplace:
     # ---------------------------------------------------------
 
     def print_sigma_statistics(self):
+        """Print, for each weight tensor, the spread of the trained weights next
+        to the posterior std, to compare the noise size with the weight size."""
 
         print(
             "\n========== Posterior std statistics =========="
@@ -895,6 +932,14 @@ class DiagonalLaplace:
 
     @torch.no_grad()
     def sample_weights(self):
+        """
+        Replace the selected model weights by ONE random sample
+        theta ~ N(theta_MAP, sigma^2).
+
+        The sample is one long vector. It is written into the weights that have
+        requires_grad=True, which are exactly the selected weights. With alpha = 0
+        the trained weights are used instead. Call restore_map_weights() after use.
+        """
 
         if self.sigma is None:
             raise RuntimeError(
@@ -929,6 +974,7 @@ class DiagonalLaplace:
 
     @torch.no_grad()
     def restore_map_weights(self):
+        """Put the trained weights back into the model (undo sampling)."""
 
         for name, p in self.model.named_parameters():
 
@@ -938,7 +984,7 @@ class DiagonalLaplace:
                 )
 
     # ---------------------------------------------------------
-    # MC forward
+    # Run the detector with random weights
     # ---------------------------------------------------------
 
     @torch.no_grad()
@@ -947,6 +993,34 @@ class DiagonalLaplace:
         ego_data,
         T=10
     ):
+        """
+        Run the detector T times, each time with new random weights, and
+        summarise the T outputs for every anchor.
+
+        Parameters
+        ----------
+        ego_data : dict
+            The "ego" part of an OpenCOOD batch.
+        T : int
+            Number of runs.
+
+        Returns
+        -------
+        dict, per anchor:
+            mean_cls_prob       [B, A, H, W]   mean of sigmoid(psm) over the T runs
+            var_cls_prob        [B, A, H, W]   variance of sigmoid(psm)
+            predictive_entropy  entropy of the mean probability
+            mutual_information  predictive entropy - mean entropy of each run
+                                (the model / epistemic part)
+            mean_reg_encoded    [B, 7A, H, W]  mean box values
+            var_reg_encoded     [B, 7A, H, W]  variance of the box values (model
+                                part only; the caller adds the noise part)
+            cls_prob_samples    [T, B, A, H, W]
+            reg_samples         [T, B, 7A, H, W]
+
+        Note: the faster "glm" and "linearized" methods are in
+        tools/inference_laplace.py, not here.
+        """
 
         if T < 1:
             raise ValueError(
@@ -981,7 +1055,7 @@ class DiagonalLaplace:
 
         finally:
 
-            # Never leave random sampled weights in model.
+            # Always put the trained weights back, even after an error.
             self.restore_map_weights()
 
         psm_stack = torch.stack(
@@ -1023,14 +1097,14 @@ class DiagonalLaplace:
             cls_prob_samples
         ).mean(dim=0)
 
-        # Epistemic classification uncertainty
+        # Model (epistemic) part of the class uncertainty
         mutual_information = (
             predictive_entropy
             - expected_entropy
         ).clamp_min(0.0)
 
         # -----------------------------------------------
-        # Regression moment matching
+        # Box values: mean and variance over the T runs
         # -----------------------------------------------
 
         mean_reg_encoded = rm_stack.mean(
@@ -1075,6 +1149,8 @@ class DiagonalLaplace:
         prob,
         eps=1e-8
     ):
+        """Entropy of a yes / no probability: -p log p - (1-p) log(1-p), in nats.
+        p is kept away from 0 and 1 to avoid log(0)."""
 
         p = prob.clamp(
             min=eps,
@@ -1089,7 +1165,7 @@ class DiagonalLaplace:
         )
 
     # ---------------------------------------------------------
-    # Convert Bayesian mean probability back to logits
+    # Turn the mean probability back into a logit
     # ---------------------------------------------------------
 
     @staticmethod
@@ -1098,9 +1174,8 @@ class DiagonalLaplace:
         eps=1e-6
     ):
         """
-        Allows normal OpenCOOD postprocessor to be reused.
-
-        sigmoid(logit(p)) == p
+        Inverse of sigmoid: sigmoid(logit(p)) == p.
+        OpenCOOD's post-processing expects logits, so this lets us reuse it.
         """
 
         p = probability.clamp(
@@ -1119,12 +1194,10 @@ class DiagonalLaplace:
         result
     ):
         """
-        Create ordinary OpenCOOD output dictionary.
+        Make a normal OpenCOOD output dict {"psm": logits, "rm": box values}.
 
-        The Bayesian classification mean is a probability.
-        OpenCOOD normally expects psm to be logits.
-
-        Therefore convert probability -> equivalent logit.
+        The mean class value is a probability, but OpenCOOD expects a logit,
+        so it is turned back into a logit first.
         """
 
         bayes_psm = self.probability_to_logit(
@@ -1147,6 +1220,11 @@ class DiagonalLaplace:
         self,
         path
     ):
+        """
+        Save everything needed to rebuild the posterior later without the
+        training data: trained weights, F, weight names, n_data, noise_var,
+        curvature type, and (if set) alpha, prior precision and sigma.
+        """
 
         torch.save(
             {
@@ -1175,7 +1253,7 @@ class DiagonalLaplace:
                     self.noise_var,
 
                 "curvature_type":
-                    getattr(self, "curvature_type", "ef")
+                    getattr(self, "curvature_type", "unknown")
             },
             path
         )
@@ -1190,6 +1268,13 @@ class DiagonalLaplace:
         self,
         path
     ):
+        """
+        Load a file made by save() (by compute_laplace.py).
+
+        The file must be for the same scope (same weight names), otherwise a
+        ValueError is raised. All tensors are moved to self.device and the model
+        gets its trained weights back. Call set_posterior() after loading.
+        """
 
         checkpoint = torch.load(
             path,
@@ -1233,7 +1318,7 @@ class DiagonalLaplace:
         )
 
         self.n_data = checkpoint.get("n_data", None)
-        self.curvature_type = checkpoint.get("curvature_type", "ef")
+        self.curvature_type = checkpoint.get("curvature_type", "unknown")
         self.noise_var = checkpoint.get("noise_var", None)
         if self.noise_var is not None:
             self.noise_var = self.noise_var.to(self.device)
@@ -1246,7 +1331,7 @@ class DiagonalLaplace:
                 "compute_laplace.py."
             )
 
-        # Move loaded tensors to current device.
+        # Move the loaded tensors to the current device.
         self.theta_map = {
             k: v.to(self.device)
             for k, v in self.theta_map.items()

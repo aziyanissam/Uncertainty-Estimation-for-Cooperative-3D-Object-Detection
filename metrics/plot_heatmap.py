@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
 """
-Bird's-eye-view uncertainty heatmaps for any number of methods on the SAME frame.
+Bird's-eye-view uncertainty heatmaps: several methods side by side on the
+SAME frame.
 
-Input: one standardized .npz per method (written by inference_vn.py,
-inference_laplace.py, inference_mc.py), e.g.
+Input: one .npz file per method (written by inference_vn.py,
+inference_laplace.py and inference_mc.py), e.g.
     --npz <vn_dir>/visualization_npz_vn/00123.npz      --label "VN-ES"
     --npz <laplace_dir>/visualization_npz_laplace/00123.npz --label "Baseline + Laplace"
     --npz <laplace_dir>/visualization_npz_laplace/00123.npz --label "Laplace (epistemic)" \
           --key epistemic_reg_variance
 
-What is plotted
-- Regression: the box-centre std in metres, sqrt(d^2 (var_x + var_y) + h^2 var_z)
-  (d = anchor diagonal, h = anchor height), i.e. the same quantity used for
-  AUSE / Pearson / Spearman (metrics.uncertainty_matching_utils.centre_variance_m2).
-  Each BEV cell shows the mean over the anchor orientations at that cell.
-  Because every method is in metres, one shared colour scale is meaningful.
-- Classification (--kind classification): the chosen dense classification
-  uncertainty (e.g. mutual_information), averaged over anchors.
-- The map is placed with the frame's own cav_lidar_range, so it lines up
-  with the LiDAR points and boxes.
+What is shown
+- Box uncertainty (default): the std of the box centre in metres,
+  sqrt(d^2 (var_x + var_y) + h^2 var_z), d = anchor diagonal,
+  h = anchor height (see uncertainty_matching_utils.centre_variance_m2).
+  Each BEV cell shows the mean over the anchors at that cell.
+  All methods are in metres, so one colour scale can be shared.
+- Class uncertainty (--kind classification): the chosen class
+  uncertainty map (e.g. mutual_information), mean over anchors.
+- The map uses the frame's cav_lidar_range, so it lines up with the LiDAR
+  points and the boxes.
 
-The script does not alter or recompute any model uncertainty.
+This script only plots; it does not change or recompute any uncertainty.
 """
 
 import argparse
@@ -33,10 +34,12 @@ from matplotlib.ticker import FormatStrFormatter
 try:
     from metrics.uncertainty_matching_utils import centre_variance_m2
 except ModuleNotFoundError:
-    # Allows: python metrics/plot_heatmap.py ... from the project root.
+    # Also works when run as: python metrics/plot_heatmap.py ... (from the project root).
     from uncertainty_matching_utils import centre_variance_m2
 
 
+# Names to look for (in this order) when --key auto. The test scripts use
+# slightly different names for the same thing.
 REG_KEYS = ["reg_variance", "regression_uncertainty", "rm_var", "var_rm",
             "variance"]
 CLS_KEYS = ["mutual_information", "classification_uncertainty",
@@ -44,6 +47,8 @@ CLS_KEYS = ["mutual_information", "classification_uncertainty",
 
 
 def parse_args():
+    """Read the options and check that --npz, --label, --key and --kind are
+    given the same number of times (one per panel)."""
     p = argparse.ArgumentParser()
     p.add_argument("--npz", action="append", required=True,
                    help="Per-frame .npz of one method. Repeat per panel.")
@@ -96,6 +101,8 @@ def parse_args():
 
 
 def pick(d, key, defaults):
+    """Return (array, name) for key from the npz file d. With key == "auto",
+    use the first name of defaults that exists in the file."""
     keys = defaults if key == "auto" else [key]
     for k in keys:
         if k in d.files:
@@ -105,7 +112,14 @@ def pick(d, key, defaults):
 
 
 def uncertainty_map(d, key, kind, a):
-    """Returns (H, W) map and a description of what it shows."""
+    """
+    Make the (H, W) map to plot, and a short text saying what it is.
+
+    Box uncertainty: the variance [7A, H, W] is reshaped to [A, 7, H, W],
+    turned into a centre variance in m^2 per anchor, averaged over the A
+    anchors and square-rooted (metres).
+    Class uncertainty: the [A, H, W] map averaged over anchors.
+    """
     if kind == "regression":
         x, k = pick(d, key, REG_KEYS)
         x = np.squeeze(x, axis=0) if x.ndim == 4 else x       # [7A, H, W]
@@ -122,8 +136,10 @@ def uncertainty_map(d, key, kind, a):
 
 
 def footprint(box):
+    """Outline of a corner box [8, 3] seen from above: remove the duplicate
+    top corners, sort the 4 corners by angle, close the shape."""
     xy = np.asarray(box)[:, :2]
-    # remove duplicate top/bottom corners in BEV
+    # remove the top corners (same x / y as the bottom ones)
     _, idx = np.unique(np.round(xy, 5), axis=0, return_index=True)
     xy = xy[np.sort(idx)]
     c = xy.mean(axis=0)
@@ -133,6 +149,8 @@ def footprint(box):
 
 
 def draw_boxes(ax, arr, color, linestyle, label):
+    """Draw every box of arr [N, 8, 3] as an outline. Only the first box gets
+    a legend label."""
     arr = np.asarray(arr)
     if arr.size == 0:
         return
@@ -143,11 +161,16 @@ def draw_boxes(ax, arr, color, linestyle, label):
 
 
 def main():
+    """Load the npz files, make one map per panel, choose the colour scale,
+    draw the LiDAR points, ground truth (dashed black) and detections (red),
+    and save the figure."""
     a = parse_args()
     ds = [np.load(p, allow_pickle=True) for p in a.npz]
     maps, descs = zip(*[uncertainty_map(d, k, kind, a)
                         for d, k, kind in zip(ds, a.key, a.kind)])
 
+    # Shared scale: 1st-99th percentile of all panels together, log scale,
+    # so colours mean the same in every panel.
     norm_shared = None
     if a.scale == "shared":
         pooled = np.concatenate([m[np.isfinite(m) & (m > 0)].ravel()
@@ -158,7 +181,7 @@ def main():
     xmin, ymin, _, xmax, ymax, _ = np.asarray(ds[0]["cav_lidar_range"])
     x0, x1 = a.xlim if a.xlim else (xmin, xmax)
     y0, y1 = a.ylim if a.ylim else (ymin, ymax)
-    # Figure width follows the plotted aspect ratio so zoomed views fill it.
+    # Figure width follows the shown area, so zoomed views fill the figure.
     panel_h = 2.9
     n = len(ds)
     ncols = max(1, min(a.ncols, n))
@@ -180,7 +203,7 @@ def main():
         if norm_shared is not None:
             norm = norm_shared
         elif a.simple:
-            # own linear scale per panel, 2nd-98th percentile: easy to read in metres
+            # own linear scale per panel (2nd-98th percentile): easy to read in metres
             v = m[np.isfinite(m) & (m > 0)]
             norm = Normalize(*np.percentile(v, [2, 98]))
         else:

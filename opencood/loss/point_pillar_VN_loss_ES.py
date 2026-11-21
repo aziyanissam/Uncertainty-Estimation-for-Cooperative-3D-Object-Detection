@@ -1,3 +1,36 @@
+"""
+Loss for variance-network models, with the Energy Score.
+
+Used by the "VN Energy Score" (VN-ES) models (point_pillar_*_VN.py, loss
+core_method ``point_pillar_VN_loss_ES``). Same as the beta-NLL loss
+(point_pillar_VN_loss_NLL.py); only the uncertainty part is different:
+
+    total = cls_weight * focal loss              (class, same as baseline)
+          + reg        * SmoothL1(rm, target)    (box mean, same as baseline)
+          + unc_weight * EnergyScore(rm, rm_logvar, target)   (box variance)
+
+Energy Score (Gneiting & Raftery, 2007; used for detection by Harakeh &
+Waslander, ICLR 2021). For a predicted distribution P and true value y:
+
+    ES(P, y) = E||X - y|| - 0.5 * E||X - X'||,   X, X' drawn from P.
+
+The first part is small when samples are close to the truth. The second
+part rewards spread, so the variance does not shrink to zero. ES is
+smallest only when P is the true distribution ("strictly proper").
+Compared with the NLL, it grows only linearly with the error, so it does
+not explode for very small variances.
+
+Here P = N(rm, exp(rm_logvar)) over the 7 encoded box values. Both
+expectations are estimated with ``energy_num_samples`` (default 32)
+samples X = mean + std * noise, so the loss has a gradient with respect to
+the log-variance.
+
+As in the NLL loss, the mean is detached (``detach_mean: true``): only the
+variance head learns from the ES, and AP stays at the baseline level.
+
+Settings (loss.args): cls_weight, reg, log_var_min, log_var_max,
+energy_num_samples, unc_weight, detach_mean.
+"""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -30,6 +63,7 @@ class WeightedSmoothL1Loss(nn.Module):
 
     @staticmethod
     def smooth_l1_loss(diff, beta):
+        """Smooth L1 of each element of diff (plain L1 if beta < 1e-5)."""
         if beta < 1e-5:
             loss = torch.abs(diff)
         else:
@@ -65,87 +99,26 @@ class WeightedSmoothL1Loss(nn.Module):
         return loss
 
 
-class GaussianNLLRegLoss(nn.Module):
-    """
-    Uncertainty-weighted SmoothL1 loss.
-
-    L = exp(-s) * SmoothL1(diff) + lambda_logvar * s
-    where s = log(sigma^2)
-
-    This preserves the original PointPillar regression objective while
-    learning heteroscedastic aleatoric uncertainty.
-    """
-
-    def __init__(self,
-                 beta=1.0 / 9.0,
-                 logvar_min=-7.0,
-                 logvar_max=7.0,
-                 lambda_logvar=0.1):
-        super().__init__()
-
-        self.beta = beta
-        self.logvar_min = logvar_min
-        self.logvar_max = logvar_max
-        self.lambda_logvar = lambda_logvar
-
-    @staticmethod
-    def smooth_l1_loss(diff, beta):
-
-        if beta < 1e-5:
-            return torch.abs(diff)
-
-        abs_diff = torch.abs(diff)
-
-        return torch.where(
-            abs_diff < beta,
-            0.5 * abs_diff ** 2 / beta,
-            abs_diff - 0.5 * beta
-        )
-
-    def forward(self,
-                input,
-                target,
-                logvar,
-                weights=None):
-
-        target = torch.where(torch.isnan(target), input, target)
-
-        diff = input - target
-
-        smooth = self.smooth_l1_loss(diff, self.beta)
-
-        # optional clamp
-        logvar = torch.clamp(
-            logvar,
-            self.logvar_min,
-            self.logvar_max
-        )
-
-        precision = torch.exp(-logvar)
-
-        loss = precision * smooth + self.lambda_logvar * logvar
-
-        if weights is not None:
-            loss *= weights.unsqueeze(-1)
-
-        return loss
-
 class EnergyScoreLoss(nn.Module):
     """
-    Energy Score for multivariate Gaussian predictions.
+    Energy Score for a Gaussian prediction with mean = rm and
+    variance = exp(logvar):
 
-    Network predicts:
-        mean = rm
-        variance = exp(logvar)
+        ES = E||X - y|| - 0.5 * E||X - X'||
 
-    Energy Score:
-        ES = E||X-y|| - 0.5 E||X-X'||
+    Both parts are estimated with S = num_samples samples
+    X_s = mean + std * noise_s, noise_s ~ N(0, 1):
+        part 1 = (1 / S)          * sum over s     of ||X_s - y||
+        part 2 = 1 / (S (S - 1))  * sum over s != t of ||X_s - X_t||
+    ||.|| is the length of the 7-value vector, so there is one score per box
+    (anchor), not one per value.
     """
 
     def __init__(self,
                  num_samples=32,
                  logvar_min=-7.0,
                  logvar_max=7.0):
+        """num_samples = S above; logvar_min / logvar_max = log-variance limits."""
 
         super().__init__()
 
@@ -159,9 +132,9 @@ class EnergyScoreLoss(nn.Module):
                 logvar,
                 weights=None):
         """
-        Returns a (B, N) loss. When weights are given, the score is only
-        computed on anchors with weight > 0 (the positives), which keeps
-        the S x S pairwise term cheap enough to use many samples.
+        Returns a (B, N) loss. If weights are given, the score is only computed
+        on anchors with weight > 0 (the positive anchors). This keeps the S x S
+        part cheap, so we can use many samples.
         """
         target = torch.where(torch.isnan(target), input, target)
 
@@ -177,9 +150,7 @@ class EnergyScoreLoss(nn.Module):
         return loss
 
     def energy_score(self, input, target, logvar):
-        """
-        input, target, logvar: (..., 7). Returns the ES per box, shape (...).
-        """
+        """input, target, logvar: (..., 7). Returns one ES per box, shape (...)."""
         logvar = torch.clamp(
             logvar,
             self.logvar_min,
@@ -202,7 +173,7 @@ class EnergyScoreLoss(nn.Module):
         # (S,...,7)
 
         ###################################################
-        # First ES term
+        # First ES part
         ###################################################
 
         term1 = (
@@ -213,7 +184,7 @@ class EnergyScoreLoss(nn.Module):
         term1 = term1.mean(dim=0)
 
         ###################################################
-        # Second ES term
+        # Second ES part
         ###################################################
 
         diff = (
@@ -221,8 +192,8 @@ class EnergyScoreLoss(nn.Module):
                 - samples.unsqueeze(1)
         )
 
-        # unbiased estimate of E||X-X'||: skip the S zero-distance
-        # diagonal pairs (i == j), otherwise sigma is pushed too small
+        # Mean distance between DIFFERENT samples only: skip the S pairs i == j
+        # (distance 0). Counting them would push the std too small.
         S = samples.shape[0]
         term2 = diff.norm(dim=-1)
         term2 = term2.sum(dim=(0, 1)) / (S * (S - 1))
@@ -231,7 +202,15 @@ class EnergyScoreLoss(nn.Module):
 
 
 class PointPillarVNLossES(nn.Module):
+    """
+    Energy Score loss: the normal PointPillar loss (focal loss for the
+    class + SmoothL1 for the boxes) plus an Energy Score term that trains the
+    variance head. See the top of this file. Needs "psm", "rm" and "rm_logvar"
+    in output_dict.
+    """
+
     def __init__(self, args):
+        """args = the loss.args part of the yaml config."""
         super(PointPillarVNLossES, self).__init__()
         self.reg_loss_func = WeightedSmoothL1Loss()
         logvar_min = args.get('log_var_min', -7.0)
@@ -241,9 +220,9 @@ class PointPillarVNLossES(nn.Module):
             logvar_min=logvar_min,
             logvar_max=logvar_max
         )
-        # SmoothL1 keeps training the box mean exactly like the baseline;
-        # the energy score only trains the variance (on a detached mean),
-        # so uncertainty learning cannot degrade detection AP.
+        # SmoothL1 trains the box mean exactly like the baseline. The
+        # uncertainty term only trains the variance (it gets a detached mean),
+        # so learning the uncertainty cannot make the detections (AP) worse.
         self.unc_weight = args.get('unc_weight', 1.0)
         self.detach_mean = args.get('detach_mean', True)
         self.alpha = 0.25
@@ -255,10 +234,14 @@ class PointPillarVNLossES(nn.Module):
 
     def forward(self, output_dict, target_dict):
         """
-        Parameters
-        ----------
-        output_dict : dict
-        target_dict : dict
+        Compute the total loss of one batch.
+
+        output_dict: psm [B, A, H, W], rm [B, 7A, H, W], rm_logvar [B, 7A, H, W].
+        target_dict: pos_equal_one and neg_equal_one ([B, H, W, A]) and
+        targets ([B, H, W, 7A]).
+
+        Returns the total loss (one number). The parts are saved in
+        self.loss_dict for logging.
         """
         rm = output_dict['rm']
         psm = output_dict['psm']
@@ -273,6 +256,9 @@ class PointPillarVNLossES(nn.Module):
         box_cls_labels_neg = \
             box_cls_labels_neg.view(psm.shape[0], -1).contiguous()
 
+        # Anchor weights, same as the baseline: positive and negative anchors
+        # count for the class loss, only positive anchors for the box loss.
+        # Both are divided by the number of positive anchors.
         positives = box_cls_labels > 0
         negatives = box_cls_labels_neg > 0
 
@@ -301,7 +287,7 @@ class PointPillarVNLossES(nn.Module):
         cls_loss = cls_loss_src.sum() / psm.shape[0]
         conf_loss = cls_loss * self.cls_weight
 
-        # regression
+        # Box values: [B, 7A, H, W] -> [B, H*W*A, 7] (one row per anchor)
         rm = rm.permute(0, 2, 3, 1).contiguous()
         rm = rm.view(rm.size(0), -1, 7)
         rm_logvar = rm_logvar.permute(0, 2, 3, 1).contiguous()
@@ -311,16 +297,17 @@ class PointPillarVNLossES(nn.Module):
         box_preds_sin, reg_targets_sin = self.add_sin_difference(rm,
                                                                  targets)
 
-        # box mean: same SmoothL1 regression as the baseline
+        # Box mean: same SmoothL1 loss as the baseline
         loc_loss_src = self.reg_loss_func(box_preds_sin,
                                           reg_targets_sin,
                                           weights=reg_weights)
         reg_loss = loc_loss_src.sum() / rm.shape[0]
         reg_loss *= self.reg_coe
 
-        # variance: energy score around the (detached) predicted mean
-        # the sin-encoded yaw target also depends on the predicted angle,
-        # so both sides must be detached to keep this loss off the mean
+        # Variance: Energy Score around the predicted mean, which is
+        # detached. The sin-encoded yaw target also depends on the predicted
+        # angle, so the target is detached too; then this loss cannot change
+        # the mean.
         if self.detach_mean:
             mean_for_unc = box_preds_sin.detach()
             target_for_unc = reg_targets_sin.detach()
@@ -403,6 +390,12 @@ class PointPillarVNLossES(nn.Module):
 
     @staticmethod
     def add_sin_difference(boxes1, boxes2, dim=6):
+        """
+        Yaw trick from SECOND: the predicted yaw becomes sin(yaw_pred) cos(yaw_gt)
+        and the true yaw becomes cos(yaw_pred) sin(yaw_gt). Their difference is
+        sin(yaw_pred - yaw_gt). This is smooth, and a 180-degree flip counts as no
+        error.
+        """
         assert dim != -1
         rad_pred_encoding = torch.sin(boxes1[..., dim:dim + 1]) * \
                             torch.cos(boxes2[..., dim:dim + 1])

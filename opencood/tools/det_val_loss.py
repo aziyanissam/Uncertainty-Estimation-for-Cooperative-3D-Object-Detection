@@ -1,8 +1,20 @@
-"""Detection-only (reg + conf) OPV2V validation loss per checkpoint.
+"""
+OPV2V validation loss of each saved epoch, detection part only
+(box loss + class loss).
 
-Mirrors the validation loop in opencood/tools/train.py. For VN models the
-uncertainty term is left out, so the value is comparable to the baseline loss.
+Why: we choose the best epoch of every run by this number, so baseline, MC
+and VN models are all chosen in the same way. For VN models the
+uncertainty part of the loss is left out, so the number can be compared
+with the baseline. The loop is the same as the validation in
+opencood/tools/train.py.
+
 Usage: python opencood/tools/det_val_loss.py <run_dir> <first_epoch> <last_epoch> <out.csv>
+
+Epochs already in <out.csv> are skipped, so it can be run again while
+training goes on.
+
+CSV columns: ckpt_epoch, det_loss (= reg + conf), reg_loss, conf_loss,
+total_loss (for VN models this includes the uncertainty part).
 """
 import os
 import statistics
@@ -17,7 +29,7 @@ from opencood.tools import train_utils
 
 run_dir, e0, e1, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 hypes = load_yaml(os.path.join(run_dir, 'config.yaml'))
-# Always validate on OPV2V (baseline config.yaml was edited to V2V4Real for testing).
+# Always validate on OPV2V (the config.yaml may have been changed to V2V4Real for testing).
 hypes['dataset'] = 'opv2v'
 hypes['validate_dir'] = '/data/s3/aziya_master_workspace/opv2v_data/validate'
 

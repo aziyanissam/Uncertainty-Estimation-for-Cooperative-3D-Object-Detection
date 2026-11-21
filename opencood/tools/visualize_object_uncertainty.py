@@ -1,37 +1,36 @@
 """
-Object-centric spatial uncertainty (objectness-probability contours).
+Object uncertainty plots: how sure is each method about where one car is?
 
-For a few detected objects, show how each method's predictive box
-distribution spreads around the object in bird's-eye view, as in Fig. 3 of
-Yun & Liu, "Laplace Approximation Based Epistemic Uncertainty Estimation in
-3D Object Detection", CoRL 2022 (following Wang et al., "Inferring Spatial
-Uncertainty in Object Detection", IROS 2020).
+For a few detected cars we draw, seen from above, the probability that a
+point belongs to the car. A sure method gives a sharp edge; an unsure
+method gives a wide blurry edge. This is Fig. 3 of Yun & Liu, CoRL 2022
+(based on Wang et al., IROS 2020).
 
-Each detected box is a distribution: mean = the predicted box, per-box
-variance of the encoded targets [x, y, z, h, w, l, yaw] from the method's own
-inference path (same code as the evaluation scripts; the variance of the
-anchor that produced the box, carried through post_process_with_variance).
-Boxes are sampled in metres:
-    centre   + N(0, (d * sigma_x)^2), N(0, (d * sigma_y)^2)  d = anchor diagonal
-    length   * exp(N(0, sigma_l^2)),  width * exp(N(0, sigma_w^2))
-    yaw      + N(0, sigma_yaw^2)
-and P(point inside the object) is the fraction of sampled boxes containing a
-BEV point. Contours of P are drawn with the LiDAR points, the ground-truth box
-and the predicted box.
+Each detected box is treated as a random box: its mean is the predicted
+box, and its variance is the variance of the 7 encoded box values
+[x, y, z, h, w, l, yaw] from the method's own test code (the same code as
+the evaluation; the variance of the anchor that made the box). We draw many
+random boxes in metres:
+    centre  + N(0, (d * std_x)^2), N(0, (d * std_y)^2)   d = anchor diagonal
+    length  * exp(N(0, std_l^2)),  width * exp(N(0, std_w^2))
+    yaw     + N(0, std_yaw^2)
+P(point inside the car) = the share of random boxes that contain the point.
+Lines of equal P are drawn together with the LiDAR points, the true box and
+the predicted box.
 
-Methods are given as repeated --method "key=value,..." strings:
+Each method is given as a --method "key=value,..." string (repeat it):
     label=...           panel title
-    type=vn|laplace     inference path
-    model_dir=...       trained model folder (config with the V2V4Real test set)
+    type=vn|laplace     which test code to use
+    model_dir=...       trained model folder (config set to V2V4Real test)
     laplace_dir=...     (laplace) folder with laplace_diag.pt
-    scope=heads|last_module|full   (laplace) must match compute_laplace.py
+    scope=heads|full    (laplace) must be the same as in compute_laplace.py
     part=aleatoric|epistemic|total (vn: aleatoric; laplace: epistemic or total)
-    num_samples=200     (laplace, scopes other than heads) JVP samples
+    num_samples=200     (laplace, full) number of JVP samples
 
-Objects are chosen automatically per frame from the --reference method
-(nearest accurate, farthest, and worst-localised true positive; IoU >= 0.5),
-or given with --object FRAME:X:Y. Each method shows its own detection nearest
-to that position (within --match_radius m).
+The cars are chosen automatically for each frame from the --reference
+method (closest well-placed, farthest, and worst-placed correct detection;
+IoU >= 0.5), or given with --object FRAME:X:Y. Every method shows its own
+detection closest to that place (within --match_radius m).
 """
 
 import argparse
@@ -57,10 +56,12 @@ from opencood.tools.inference_laplace import (
 )
 from opencood.uncertainty.diagonal_laplace import DiagonalLaplace
 
+# Probability levels drawn as lines.
 LEVELS = [0.1, 0.3, 0.5, 0.7, 0.9]
 
 
 def parse_args():
+    """Read the command-line options (see the top of this file for --method)."""
     p = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     p.add_argument("--method", action="append", required=True,
                    help="key=value,... (see module docstring). Repeat.")
@@ -80,6 +81,9 @@ def parse_args():
 
 
 def parse_method(text):
+    """Turn one --method "key=value,..." string into a dict, check that the
+    needed keys are there and fill in defaults (laplace: scope=heads,
+    num_samples=200)."""
     spec = dict(kv.split("=", 1) for kv in text.split(","))
     for key in ("label", "type", "model_dir", "part"):
         if key not in spec:
@@ -93,6 +97,8 @@ def parse_method(text):
 
 
 def load_model(model_dir, device):
+    """Load config.yaml and the trained weights from model_dir.
+    Returns (hypes, model in eval mode)."""
     hypes = load_yaml(None, argparse.Namespace(model_dir=model_dir))
     model = train_utils.create_model(hypes).to(device)
     _, model = train_utils.load_saved_model(model_dir, model)
@@ -100,10 +106,24 @@ def load_model(model_dir, device):
 
 
 # ---------------------------------------------------------------------------
-# Per-method detections with per-box variance [N, 7] (encoded units)
+# Detections of each method, with a variance [N, 7] per box (encoded units)
 # ---------------------------------------------------------------------------
 
 def run_method(spec, frames, dataset, device, seed):
+    """
+    Run one method on the given frames, with the SAME code as its evaluation
+    script, and return the detections with their variance.
+
+    vn      : one forward pass, variance = exp(rm_logvar) within the limits.
+    laplace : posterior with alpha=1 and automatic prior; "glm" for
+              scope=heads, "linearized" (JVP) for scope=full;
+              part=total adds the noise variance.
+
+    Returns
+    -------
+    hypes, {frame: {"boxes" [N,8,3], "scores" [N], "var" [N,7] (encoded
+                    variance per box), "gt" [M,8,3], "pcd" [P,4]}}
+    """
     hypes, model = load_model(spec["model_dir"], device)
     loss_args = hypes.get("loss", {}).get("args", {})
     lv_min = loss_args.get("log_var_min", -7.0)
@@ -165,6 +185,7 @@ def run_method(spec, frames, dataset, device, seed):
 
 
 def _np(x, empty_shape):
+    """Tensor -> numpy array; None -> an empty array of shape empty_shape."""
     if x is None:
         return np.zeros(empty_shape, dtype=np.float32)
     return x.detach().cpu().numpy()
@@ -175,14 +196,14 @@ def _np(x, empty_shape):
 # ---------------------------------------------------------------------------
 
 def _bev_corners(box):
-    """The 4 BEV corners of an (8, 3) corner box, ordered around the centre."""
+    """The 4 corners (seen from above) of an (8, 3) corner box, in order around the centre."""
     xy = box[:4, :2].astype(np.float64)
     c = xy.mean(axis=0)
     return xy[np.argsort(np.arctan2(xy[:, 1] - c[1], xy[:, 0] - c[0]))], c
 
 
 def footprint(box):
-    """BEV footprint of an (8, 3) corner box: centre, unit long axis, L, W."""
+    """Box seen from above: centre, direction of the long side, length, width."""
     xy, c = _bev_corners(box)
     e1, e2 = xy[1] - xy[0], xy[3] - xy[0]
     if np.linalg.norm(e1) < np.linalg.norm(e2):
@@ -192,19 +213,20 @@ def footprint(box):
 
 
 def polygon(box):
+    """Closed outline (5 x 2 points) of an (8, 3) corner box, for plotting."""
     xy, _ = _bev_corners(box)
     return np.vstack([xy, xy[:1]])
 
 
 def metric_sigmas(var7, anchor_args):
-    """Encoded per-box variance -> std of centre (m), log-size, yaw (rad)."""
+    """Encoded box variance -> std of the centre (m), of log size, and of yaw (rad)."""
     d = np.hypot(anchor_args["l"], anchor_args["w"])
     sd = np.sqrt(np.maximum(var7, 0.0))
     return {"x": d * sd[0], "y": d * sd[1], "w": sd[4], "l": sd[5], "yaw": sd[6]}
 
 
 def objectness_map(box, sig, gx, gy, n_samples, rng, device):
-    """P(point inside the object) on the grid (gx, gy) by box sampling."""
+    """P(point inside the car) on the grid (gx, gy), from random boxes."""
     c, u, length, width = footprint(box)
     pts = torch.tensor(np.stack([gx.ravel(), gy.ravel()], 1),
                        dtype=torch.float32, device=device)
@@ -230,11 +252,11 @@ def objectness_map(box, sig, gx, gy, n_samples, rng, device):
 
 
 # ---------------------------------------------------------------------------
-# Object selection
+# Choose which cars to show
 # ---------------------------------------------------------------------------
 
 def true_positives(det):
-    """Greedy AP-style matching (IoU >= 0.5): list of (pred_idx, gt_idx)."""
+    """Match detections to true boxes like in AP (IoU >= 0.5): list of (pred_idx, gt_idx)."""
     if len(det["boxes"]) == 0 or len(det["gt"]) == 0:
         return []
     ious = bev_iou_matrix(det["boxes"], det["gt"])
@@ -251,15 +273,15 @@ def true_positives(det):
 
 
 def choose_objects(det, others=(), radius=2.0):
-    """Nearest accurate, farthest, and worst-localised true positive of the
-    reference method, preferring objects that every other method also
-    detected (a detection within `radius` m), so that no panel is empty."""
+    """Pick the closest well-placed, the farthest and the worst-placed correct
+    detection of the reference method. Prefer cars that every other method
+    also found (a detection within radius m), so no panel is empty."""
     rows = []
     for i, j in true_positives(det):
         c = footprint(det["boxes"][i])[0]
         g = footprint(det["gt"][j])[0]
         if np.linalg.norm(c) < 3.0:
-            # the ego vehicle itself (labelled by the other CAV) — skip
+            # skip the ego car itself (it is labelled by the other vehicle)
             continue
         rows.append((i, float(np.linalg.norm(c)), float(np.linalg.norm(c - g))))
     common = [r for r in rows
@@ -281,6 +303,8 @@ def choose_objects(det, others=(), radius=2.0):
 
 
 def nearest(boxes, xy, radius):
+    """Index of the box whose centre is closest to xy, or None if no box is
+    within radius metres."""
     if len(boxes) == 0:
         return None
     dist = [np.linalg.norm(footprint(b)[0] - xy) for b in boxes]
@@ -293,6 +317,8 @@ def nearest(boxes, xy, radius):
 # ---------------------------------------------------------------------------
 
 def main():
+    """Load the test set, run every method, choose the cars and save one
+    figure per car with one panel per method."""
     args = parse_args()
     specs = [parse_method(m) for m in args.method]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -359,8 +385,8 @@ def main():
                     rng = np.random.default_rng(args.seed + 1000 * frame + r)
                     prob = objectness_map(d["boxes"][k], sig, gx, gy,
                                           args.box_samples, rng, device)
-                    # light sky blue (unlikely) -> navy (certainly the car); no green, so the
-                    # black ground-truth and red detection boxes stay visible
+                    # light blue (unlikely) -> dark blue (surely the car). No green, so the
+                    # black true boxes and red detected boxes stay easy to see.
                     mappable = ax.contourf(gx, gy, prob, levels=[0.02] + LEVELS + [1.0],
                                            colors=["#bfe3ff", "#8cc8f5", "#5aa7e6",
                                                    "#3182cc", "#1a5ca8", "#0b3175"],

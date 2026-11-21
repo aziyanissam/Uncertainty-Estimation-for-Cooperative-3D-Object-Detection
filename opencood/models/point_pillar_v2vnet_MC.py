@@ -1,3 +1,22 @@
+"""
+V2VNet with MC-dropout (thesis method "MC-dropout").
+
+The model in short:
+  LiDAR points -> PillarVFE (features of small vertical columns, "pillars")
+  -> PointPillarScatter (pillars -> 2-D bird's-eye-view (BEV) image)
+  -> 2-D CNN backbone -> fusion of the vehicles -> 1x1-conv heads
+  (cls_head: one score per anchor, reg_head: 7 box values per anchor).
+Fusion: V2VNet message passing between the vehicles with a ConvGRU.
+
+Only change from the normal V2VNet: one extra dropout layer, ``mc_dropout``,
+on the fused BEV feature just before cls_head / reg_head (rate
+``mc_dropout_p`` in the config, default 0.2). The model is
+trained with it from the start. At test time opencood/tools/inference_mc.py
+switches ONLY this layer on and runs the model T times; how much the T
+results differ is the model (epistemic) uncertainty.
+
+Output: {'psm': [B, A, H, W] class logits, 'rm': [B, 7A, H, W] box values}.
+"""
 import torch
 import torch.nn as nn
 
@@ -12,30 +31,27 @@ from opencood.models.sub_modules.v2v_fuse import V2VNetFusion
 
 class PointPillarV2VNetMC(nn.Module):
     """
-    Same architecture as PointPillarV2VNet (point_pillar_v2vnet.py), with one
-    added nn.Dropout on the fused BEV feature map, right before the
-    detection heads.
+    PointPillarV2VNet (point_pillar_v2vnet.py) plus one dropout layer on the
+    fused BEV feature, just before the heads.
 
-    This single class is used for BOTH the deterministic baseline run
-    (plain inference.py -- dropout sits in eval() mode there, so it's an
-    identity op and the forward pass is numerically the same as the
-    baseline model) AND the MC-Dropout run (inference_mc.py, which calls
-    enable_mc_dropout() to keep this layer sampling at test time). This
-    mirrors exactly how point_pillar_fcooper_MC.py / point_pillar_transformer_MC.py
-    are used for F-Cooper and V2X-ViT in this repo.
+    The same class works for both tests: with plain inference.py the model
+    is in eval mode, dropout does nothing, and the result is a normal
+    deterministic run; with inference_mc.py the dropout layer is switched on
+    (enable_mc_dropout) to get MC-dropout. F-Cooper MC and V2X-ViT MC work
+    the same way.
     """
     def __init__(self, args):
         super(PointPillarV2VNetMC, self).__init__()
 
         self.max_cav = args['max_cav']
-        # PIllar VFE
+        # Pillar feature encoder
         self.pillar_vfe = PillarVFE(args['pillar_vfe'],
                                     num_point_features=4,
                                     voxel_size=args['voxel_size'],
                                     point_cloud_range=args['lidar_range'])
         self.scatter = PointPillarScatter(args['point_pillar_scatter'])
         self.backbone = BaseBEVBackbone(args['base_bev_backbone'], 64)
-        # used to downsample the feature map for efficient computation
+        # optional layer that makes the feature map smaller (faster)
         self.shrink_flag = False
         if 'shrink_header' in args:
             self.shrink_flag = True
@@ -48,13 +64,11 @@ class PointPillarV2VNetMC(nn.Module):
 
         self.fusion_net = V2VNetFusion(args['v2vfusion'])
 
-        # NOTE: p is intentionally 0.2 here, not 0.7. Your own F-Cooper
-        # dropout sweep (Variance_Network.pptx, slide 5) found p=0.2 was the
-        # best accuracy/uncertainty trade-off and that p=0.7/0.9 mostly adds
-        # noise -- so this starts V2VNet at the value your own experiment
-        # already picked, instead of repeating the p=0.7 default. Still
-        # worth re-sweeping for this architecture since fusion mechanisms
-        # differ (see the accompanying notes.md).
+        # Default rate 0.2: in the F-Cooper tests 0.2 gave the best balance
+        # of accuracy and uncertainty. Set mc_dropout_p in the config to
+        # change it.
+        # MC-dropout layer: the ONLY dropout used for uncertainty; kept on at
+        # test time by inference_mc.enable_mc_dropout().
         self.mc_dropout = nn.Dropout(p=args.get('mc_dropout_p', 0.2))
 
         self.cls_head = nn.Conv2d(128 * 2, args['anchor_number'],
@@ -67,7 +81,7 @@ class PointPillarV2VNetMC(nn.Module):
 
     def backbone_fix(self):
         """
-        Fix the parameters of backbone during finetune on timedelay。
+        Freeze the backbone and head weights (used for fine-tuning).
         """
         for p in self.pillar_vfe.parameters():
             p.requires_grad = False
@@ -103,6 +117,21 @@ class PointPillarV2VNetMC(nn.Module):
         return out
 
     def forward(self, data_dict):
+        """
+        Run the detector on one batch.
+
+        Parameters
+        ----------
+        data_dict : dict
+            The "ego" part of an OpenCOOD batch: processed_lidar
+            (voxel_features, voxel_coords, voxel_num_points), record_len
+            (number of vehicles per sample) and the pose inputs.
+
+        Returns
+        -------
+        dict with 'psm' and 'rm'. mc_dropout is only active when the layer
+        is in train mode (during training, or switched on by inference_mc.py).
+        """
         voxel_features = data_dict['processed_lidar']['voxel_features']
         voxel_coords = data_dict['processed_lidar']['voxel_coords']
         voxel_num_points = data_dict['processed_lidar']['voxel_num_points']
@@ -123,10 +152,10 @@ class PointPillarV2VNetMC(nn.Module):
         batch_dict = self.backbone(batch_dict)
 
         spatial_features_2d = batch_dict['spatial_features_2d']
-        # downsample feature to reduce memory
+        # make the feature map smaller to save memory
         if self.shrink_flag:
             spatial_features_2d = self.shrink_conv(spatial_features_2d)
-        # compressor
+        # optional feature compression
         if self.compression:
             spatial_features_2d = self.naive_compressor(spatial_features_2d)
         fused_feature = self.fusion_net(spatial_features_2d,
@@ -139,6 +168,7 @@ class PointPillarV2VNetMC(nn.Module):
         # this layer (inference_mc.py's enable_mc_dropout()) it randomly
         # zeroes channels on every forward pass, which is what makes the K
         # stochastic passes in inference_mc.py disagree with each other.
+        # Element-wise dropout on the fused feature (the only change vs. baseline).
         fused_feature = self.mc_dropout(fused_feature)
 
         psm = self.cls_head(fused_feature)

@@ -1,3 +1,35 @@
+"""
+Test a detector with MC-dropout uncertainty.
+
+How MC-dropout works (Gal & Ghahramani, 2016)
+---------------------------------------------
+The MC models (point_pillar_*_MC.py) have one extra dropout layer,
+``mc_dropout``, just before cls_head / reg_head. Dropout randomly sets some
+feature values to zero. It is used in training as usual, and here we keep it
+ON at test time. Then every run of the model gives a slightly different
+result. For every test frame we run the model T times (``--mc_passes``):
+
+    mean probability = mean over runs of sigmoid(psm)
+    mean box         = mean over runs of rm
+    model part       = variance of rm over the runs
+    total variance   = model part + noise_var   (--regression_variance total)
+
+``noise_var`` is the noise of the box values. It is the mean squared error
+of the model with dropout OFF on OPV2V training frames (estimate_noise_var).
+
+As in Yun & Liu (CoRL 2022, Algorithm 1), we first take the mean over the
+T runs for every ANCHOR and then run NMS once. Each final box keeps the
+variance of its anchor. The Laplace and VN scripts do the same, so all
+methods are compared in the same way.
+
+Output (in --model_dir): eval.yaml with AP / TP / FP at IoU 0.3/0.5/0.7,
+regression ECE and NLL; one npz file per frame in visualization_npz_mc/.
+
+Usage
+-----
+    python opencood/tools/inference_mc.py --model_dir opencood/logs/<mc_run> \
+        --fusion_method intermediate --mc_passes 20
+"""
 import argparse
 import copy
 import os
@@ -8,7 +40,6 @@ import torch.nn as nn
 import open3d as o3d
 from torch.utils.data import DataLoader
 import cv2
-import csv
 import numpy as np
 
 
@@ -17,12 +48,15 @@ from opencood.tools import train_utils, infrence_utils
 from opencood.data_utils.datasets import build_dataset
 from opencood.visualization import vis_utils
 from opencood.utils import eval_utils
-from metrics.calibration_utils import PaperCalibrationAccumulator
+from metrics.calibration_utils import RegressionCalibrationAccumulator
 
-
-from metrics.uncertainty_matching_utils import match_error_uncertainty_pairs
 
 def save_uncertainty_maps(var_psm, var_rm, save_dir, frame_id):
+    """
+    Debug helper (not used in the main loop): save the class and box variance
+    maps of one frame as colour PNG images (mean over anchors, each scaled to
+    its own maximum).
+    """
 
     os.makedirs(save_dir, exist_ok=True)
 
@@ -54,12 +88,13 @@ def save_uncertainty_maps(var_psm, var_rm, save_dir, frame_id):
 
 def enable_mc_dropout(model):
     """
-    Keep model in eval mode, but enable dropout layers only.
-    If the model has a dedicated layer named 'mc_dropout' (our MC models),
-    only that layer is switched on; other dropout layers inside the network
-    (e.g. in CoBEVT's attention fusion) stay off, so the MC method is the same
-    for every architecture. Models without it: all dropout layers (old
-    behaviour; F-Cooper MC has only mc_dropout, so it is unchanged).
+    Keep the model in eval mode, but switch dropout back on.
+
+    If the model has a layer named 'mc_dropout' (our MC models), only that
+    layer is switched on. Other dropout layers inside the network (e.g. in
+    CoBEVT's attention fusion) stay off, so MC-dropout is the same for every
+    detector. If there is no 'mc_dropout' layer, all dropout layers are
+    switched on (old behaviour).
     """
     model.eval()
     dropouts = [(name, m) for name, m in model.named_modules()
@@ -73,11 +108,10 @@ def enable_mc_dropout(model):
 
 def check_dropout_exists(model):
     """
-    MC-Dropout only produces meaningful (non-zero) variance if the model
-    actually contains at least one Dropout layer. If none exist, every
-    stochastic forward pass is bit-identical, and every uncertainty number
-    computed below is silently exactly zero, regardless of mc_passes.
-    Run this ONCE before trusting any results from this script.
+    Check that the model has at least one dropout layer.
+
+    Without dropout, all T runs give exactly the same result, and every
+    uncertainty number would be zero. This prints a clear warning in that case.
     """
     found = []
     for name, m in model.named_modules():
@@ -101,10 +135,9 @@ def check_dropout_exists(model):
 
 def probability_to_logit(probability, eps=1e-6):
     """
-    sigmoid(logit(p)) == p -- lets the T-pass-averaged probability be fed
-    back through the normal OpenCOOD postprocessor, which expects raw psm
-    logits (same trick used in the Laplace pipeline's
-    DiagonalLaplace.probability_to_logit).
+    Inverse of sigmoid: sigmoid(logit(p)) == p. OpenCOOD post-processing
+    expects logits, so the mean probability is turned back into a logit
+    (same as DiagonalLaplace.probability_to_logit).
     """
     p = probability.clamp(min=eps, max=1.0 - eps)
     return torch.log(p / (1.0 - p))
@@ -113,11 +146,12 @@ def probability_to_logit(probability, eps=1e-6):
 @torch.no_grad()
 def estimate_noise_var(model, hypes, device, n_frames, train_dataset='opv2v'):
     """
-    Homoscedastic observation-noise variance per encoded regression dim
-    [x, y, z, h, w, l, sin(dyaw)] = mean squared residual of the
-    deterministic (dropout-off) model on positive anchors of n_frames
-    TRAINING frames. This is the tau^-1 term of MC-dropout regression
-    (Gal & Ghahramani, 2016): predictive var = tau^-1 + sample variance.
+    Measure the noise variance of the 7 box values [x, y, z, h, w, l,
+    sin(dyaw)]: the mean squared error of the model (dropout OFF) on positive
+    anchors of n_frames TRAINING frames.
+
+    In MC-dropout the total variance is this noise plus the variance between
+    the runs (the tau^-1 term of Gal & Ghahramani, 2016).
     """
     train_hypes = copy.deepcopy(hypes)
     train_hypes['dataset'] = train_dataset
@@ -150,6 +184,8 @@ def estimate_noise_var(model, hypes, device, n_frames, train_dataset='opv2v'):
 
 
 def test_parser():
+    """Read the command-line options: the normal OpenCOOD ones plus
+    --mc_passes, --seed, --regression_variance and --noise_frames."""
     parser = argparse.ArgumentParser(description="synthetic data generation")
     parser.add_argument('--model_dir', type=str, required=True,
                         help='Continued training path')
@@ -187,6 +223,8 @@ def test_parser():
 
 
 def main():
+    """Load the MC model, switch on mc_dropout, run T times per test frame
+    and evaluate the mean result (see the top of this file)."""
     opt = test_parser()
     assert opt.fusion_method in ['late', 'early', 'intermediate', 'nofusion']
     assert not (opt.show_vis and opt.show_sequence), \
@@ -223,6 +261,8 @@ def main():
     mc_passes = opt.mc_passes
     torch.manual_seed(opt.seed)
 
+    # Measure the noise with dropout still OFF (the model is in eval mode
+    # here), before enable_mc_dropout() switches it on.
     noise_var_map = None
     if opt.fusion_method == 'intermediate' and \
             opt.regression_variance == 'total':
@@ -230,21 +270,16 @@ def main():
 
     if opt.fusion_method == 'intermediate':
         enable_mc_dropout(model)
-        # CRITICAL CHECK: MC-Dropout is silently a no-op if the model has
-        # no Dropout layer anywhere. Verify before spending any GPU time.
+        # Important check: without a dropout layer MC-dropout does nothing.
+        # Check this before using GPU time.
         check_dropout_exists(model)
     else:
         model.eval()
 
-    # Same IoU thresholds (0.3 / 0.5) as the baseline, VN and Laplace scripts.
+    # Same IoU thresholds (0.3 / 0.5 / 0.7) as the baseline, VN and Laplace scripts.
     result_stat = {0.5: {'tp': [], 'fp': [], 'gt': 0},
-                   0.3: {'tp': [], 'fp': [], 'gt': 0}}
-    result_stat_short = {0.5: {'tp': [], 'fp': [], 'gt': 0},
-                         0.3: {'tp': [], 'fp': [], 'gt': 0}}
-    result_stat_middle = {0.5: {'tp': [], 'fp': [], 'gt': 0},
-                          0.3: {'tp': [], 'fp': [], 'gt': 0}}
-    result_stat_long = {0.5: {'tp': [], 'fp': [], 'gt': 0},
-                        0.3: {'tp': [], 'fp': [], 'gt': 0}}
+                   0.3: {'tp': [], 'fp': [], 'gt': 0},
+                   0.7: {'tp': [], 'fp': [], 'gt': 0}}
 
     if opt.show_sequence:
         vis = o3d.visualization.Visualizer()
@@ -260,21 +295,10 @@ def main():
             vis_aabbs_gt.append(o3d.geometry.TriangleMesh())
             vis_aabbs_pred.append(o3d.geometry.TriangleMesh())
 
-    total_var_psm = 0.0
-    total_var_rm = 0.0
-    count = 0
+    # Regression ECE + NLL on positive anchors (encoded box values).
+    reg_calibration = RegressionCalibrationAccumulator(n_reg_levels=10)
 
-    # NOTE: pred variance is now in ENCODED regression-target space (same
-    # convention as the Laplace pipeline's var_reg_encoded), not decoded
-    # physical meters -- keeps MC-Dropout and Laplace numbers on the same
-    # footing for direct comparison.
-    prediction_errors = []
-    prediction_variances = []
-
-    # Feng et al. paper-style dense classification + marginal regression ECE.
-    paper_calibration = PaperCalibrationAccumulator(n_cls_bins=10, n_reg_levels=10)
-
-    # Standardized per-frame files used by plot_all_uncertainty_methods.py
+    # One npz file per frame, for the uncertainty plots.
     visualization_npz_dir = os.path.join(opt.model_dir, 'visualization_npz_mc')
     os.makedirs(visualization_npz_dir, exist_ok=True)
 
@@ -302,31 +326,17 @@ def main():
                                                           opencood_dataset)
             elif opt.fusion_method == 'intermediate':
                 # ==========================================================
-                # Detection-level MC Dropout -- FAST version.
+                # MC-dropout, fast version
                 #
-                # Previously: each of the T stochastic passes was decoded +
-                # NMS'd independently, then detections were associated
-                # across passes with a Python-level greedy nearest-track
-                # matcher: T separate NMS calls plus an O(T x N^2)
-                # association loop per frame -- the dominant cost after the
-                # T forward passes themselves.
+                # We first take the mean of psm / rm over the T runs for every anchor
+                # (for the class: mean of the probability), then run NMS ONCE on the
+                # mean. Each final box gets the variance of the anchor that produced it
+                # (post_process_with_variance). This is the method of Yun & Liu (CoRL
+                # 2022, Algorithm 1) and the same as our Laplace script, so the two
+                # methods are compared fairly. It needs 1 NMS instead of T.
                 #
-                # Now: average psm/rm across the T passes FIRST (in
-                # probability space for classification), run NMS ONCE on
-                # the averaged output, and recover per-box uncertainty via
-                # the variance of the anchor that produced each final box
-                # (carried through post_process_with_variance). This is the standard MCBI approach (Yun et al.,
-                # CoRL 2022, Algorithm 1), and matches exactly how the
-                # Laplace pipeline computes uncertainty for this same
-                # model -- so MC-Dropout and Laplace results become
-                # directly, apples-to-apples comparable. 1 NMS call
-                # instead of T, no association loop.
-                #
-                # Trade-off: this can no longer express "the object was
-                # completely missed in some passes" as a separate signal
-                # the way the old track-based min_track_observations
-                # filter could -- if you need that behavior back, the
-                # per-pass-NMS approach is the one to restore.
+                # Limitation: it cannot show "this object was missed in some runs".
+                # For that, each run would need its own NMS and a matching step.
                 # ==========================================================
                 psm_samples = []
                 rm_samples = []
@@ -336,6 +346,8 @@ def main():
                     psm_samples.append(output_t['psm'].detach())
                     rm_samples.append(output_t['rm'].detach())
 
+                # Take the mean of the probabilities, sigmoid first, then mean
+                # (not sigmoid of the mean logit).
                 psm_stack = torch.stack(psm_samples, dim=0)   # T,B,anchor_num,H,W
                 rm_stack = torch.stack(rm_samples, dim=0)     # T,B,7*anchor_num,H,W
 
@@ -348,30 +360,22 @@ def main():
                 var_rm = var_rm_epistemic
                 if opt.regression_variance == 'total':
                     if noise_var_map is None:
-                        # rm channels are anchor-major: channel = anchor*7 + dim
+                        # rm channel = anchor * 7 + box value
                         n_anchor_rm = var_rm.shape[1] // 7
                         noise_var_map = noise_var.repeat(n_anchor_rm).view(
                             1, -1, 1, 1)
                     var_rm = var_rm_epistemic + noise_var_map
 
-                total_var_psm += var_cls_prob.mean().item()
-                total_var_rm += var_rm.mean().item()
-                count += 1
-
-                # Paper-style calibration uses dense object/background labels and
-                # positive-anchor encoded regression targets. No 2 m matching.
-                paper_calibration.update(
-                    cls_prob=mean_cls_prob,
+                reg_calibration.update(
                     reg_mean=mean_rm,
                     reg_var=var_rm,
                     batch_data=batch_data,
                 )
 
-                # Single NMS call on the T-pass-averaged prediction. The
-                # regression variance is carried through the same threshold /
-                # NMS / range filter, so each final box gets the variance of
-                # the anchor that produced it (same protocol as VN and
-                # Laplace). Boxes and scores are identical to post_process.
+                # One NMS on the mean result. The variance goes through the same score
+                # threshold / NMS / range filter, so each final box keeps the variance
+                # of its anchor (same as VN and Laplace). Boxes and scores are the same
+                # as post_process gives.
                 bayes_psm = probability_to_logit(mean_cls_prob)
                 output_dict_mean = {'ego': {
                     'psm': bayes_psm, 'rm': mean_rm,
@@ -389,20 +393,8 @@ def main():
                 pred_var_tensor = None
 
             # ==========================================================
-            # Regression uncertainty-quality pairs.
-            # Shared one-to-one AP-style BEV-IoU matching (IoU >= 0.5).
-            # ==========================================================
-            match_result = match_error_uncertainty_pairs(
-                pred_box_tensor, pred_score, pred_var_tensor, gt_box_tensor,
-                iou_threshold=0.5,
-                anchor_args=hypes['postprocess']['anchor_args'])
-            prediction_errors.extend(match_result["errors_m"].tolist())
-            prediction_variances.extend(match_result["uncertainties"].tolist())
-
-            # ==========================================================
-            # Standardized uncertainty visualization package (MC Dropout)
-            # This only SAVES quantities already computed above.
-            # It does not change MC-Dropout inference or evaluation.
+            # Save one npz file for the uncertainty plots (MC-dropout).
+            # This only saves values computed above; it does not change the results.
             # ==========================================================
             if opt.fusion_method == 'intermediate':
                 pcd_np = batch_data['ego']['origin_lidar'][0]
@@ -443,27 +435,8 @@ def main():
                                        gt_box_tensor, result_stat, 0.5)
             eval_utils.caluclate_tp_fp(pred_box_tensor, pred_score,
                                        gt_box_tensor, result_stat, 0.3)
-
             eval_utils.caluclate_tp_fp(pred_box_tensor, pred_score,
-                                       gt_box_tensor, result_stat_short, 0.5,
-                                       left_range=0, right_range=30)
-            eval_utils.caluclate_tp_fp(pred_box_tensor, pred_score,
-                                       gt_box_tensor, result_stat_short, 0.3,
-                                       left_range=0, right_range=30)
-
-            eval_utils.caluclate_tp_fp(pred_box_tensor, pred_score,
-                                       gt_box_tensor, result_stat_middle, 0.5,
-                                       left_range=30, right_range=50)
-            eval_utils.caluclate_tp_fp(pred_box_tensor, pred_score,
-                                       gt_box_tensor, result_stat_middle, 0.3,
-                                       left_range=30, right_range=50)
-
-            eval_utils.caluclate_tp_fp(pred_box_tensor, pred_score,
-                                       gt_box_tensor, result_stat_long, 0.5,
-                                       left_range=50, right_range=100)
-            eval_utils.caluclate_tp_fp(pred_box_tensor, pred_score,
-                                       gt_box_tensor, result_stat_long, 0.3,
-                                       left_range=50, right_range=100)
+                                       gt_box_tensor, result_stat, 0.7)
 
             if opt.save_npy:
                 npy_save_path = os.path.join(opt.model_dir, 'npy_mc')
@@ -517,28 +490,12 @@ def main():
                 vis.update_renderer()
                 time.sleep(0.001)
 
-    if count > 0:
-        avg_var_psm = total_var_psm / count
-        avg_var_rm = total_var_rm / count
-        print("Average MC uncertainty / variance psm (raw feature map):", avg_var_psm)
-        print("Average MC uncertainty / variance rm (raw feature map):", avg_var_rm)
-
-    # Save matched TP error/uncertainty pairs only.
-    # Pearson, Spearman and AUSE are computed centrally in metrics/.
-    err_var_csv = os.path.join(opt.model_dir, "error_vs_variance_mc.csv")
-    with open(err_var_csv, "w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["error_m", "mean_variance"])
-        writer.writerows(zip(prediction_errors, prediction_variances))
-    print(f"Saved {len(prediction_errors)} matched error/variance pairs to {err_var_csv}")
-
-    # Canonical paper-style classification + regression ECE.
-    paper_calibration.save(opt.model_dir, "mc_dropout")
-
-    eval_utils.eval_final_results(result_stat, opt.model_dir)
-    eval_utils.eval_final_results(result_stat_short, opt.model_dir, "short")
-    eval_utils.eval_final_results(result_stat_middle, opt.model_dir, "middle")
-    eval_utils.eval_final_results(result_stat_long, opt.model_dir, "long")
+    if reg_calibration.nll_count == 0:
+        # no box variance for the other fusion types
+        eval_utils.eval_final_results(result_stat, opt.model_dir)
+    else:
+        eval_utils.eval_final_results(result_stat, opt.model_dir,
+                                      reg_calibration.summary())
     if opt.show_sequence:
         vis.destroy_window()
 

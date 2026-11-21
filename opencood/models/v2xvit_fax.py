@@ -1,3 +1,11 @@
+"""
+V2X-ViT for the domain-adaptation (DA) training (opencood/tools/train_da.py).
+Not used in the uncertainty experiments.
+
+In eval mode it is exactly PointPillarTransformer. In train mode data_dict
+is a list [source_batch, target_batch]. Both go through the same network,
+and the features of both are returned, so a DA loss can make them similar.
+"""
 import torch
 import torch.nn as nn
 from einops import repeat
@@ -11,6 +19,11 @@ class V2XViTFax(PointPillarTransformer):
         super(V2XViTFax, self).__init__(args)
 
     def forward(self, data_dict):
+        """
+        Eval mode: data_dict is one batch -> {'psm', 'rm'}.
+        Train mode: data_dict = [source, target] -> psm / rm of the source, plus
+        source_feature, target_feature, target_psm and target_rm.
+        """
 
         # ===== Normal inference =====
         if not self.training:
@@ -38,7 +51,6 @@ class V2XViTFax(PointPillarTransformer):
 
             # ===== Backbone =====
             batch_dict = self.pillar_vfe(batch_dict)
-            print("did you go here")
             batch_dict = self.scatter(batch_dict)
             batch_dict = self.backbone(batch_dict)
 

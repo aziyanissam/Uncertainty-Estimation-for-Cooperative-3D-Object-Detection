@@ -1,28 +1,32 @@
 """
-Compute diagonal Laplace curvature for a trained OpenCOOD detector.
+Compute the Laplace curvature of a trained detector (step 1 of 2).
 
-This script:
+What it does:
+1. Loads a trained OpenCOOD model.
+2. Loads the TRAINING data (OPV2V train).
+3. Chooses the weights that get uncertainty ("--param_scope").
+4. Computes the curvature F of these weights: the exact GGN for the
+   heads, or the sampled Fisher for bigger scopes.
+5. Saves the trained weights and F to a file.
 
-1. Loads an already-trained OpenCOOD model / MAP checkpoint.
-2. Builds the training dataset and dataloader.
-3. Selects the parameters that receive the Laplace approximation.
-4. Computes an empirical diagonal curvature estimate using the native
-   OpenCOOD detection loss.
-5. Saves MAP parameters + curvature for later posterior construction
-   and uncertainty inference.
+F only depends on the trained model and the training data, so this is done
+once per model and scope. Step 2, inference_laplace.py, reads the file,
+builds the posterior and tests on V2V4Real.
 
-Important
----------
-The curvature in this implementation is estimated from squared gradients
-of the OpenCOOD detector training objective:
+Usage
+-----
+    # last layer (cls_head + reg_head), exact GGN
+    python opencood/tools/compute_laplace.py \
+        --model_dir opencood/logs/<run> --param_scope heads
 
-    F_diag ~= E[(dL / dtheta)^2]
+    # whole network, sampled Fisher (one fake label per frame)
+    python opencood/tools/compute_laplace.py \
+        --model_dir opencood/logs/<run> --param_scope full
 
-laplace-torch is subsequently used by DiagonalLaplace for posterior
-construction and posterior parameter sampling.
-
-Therefore this script should NOT be described as using laplace-torch's
-native GGN/Hessian backend for curvature.
+Output
+------
+<model_dir>_laplace/laplace_diag.pt (see DiagonalLaplace.save).
+The training folder itself is never changed.
 """
 
 import argparse
@@ -34,7 +38,7 @@ from torch.utils.data import DataLoader
 
 
 # ---------------------------------------------------------------------
-# Make project root importable when this script is executed directly.
+# Let Python find the project when this file is run directly.
 # ---------------------------------------------------------------------
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -57,10 +61,11 @@ from opencood.uncertainty.diagonal_laplace import DiagonalLaplace
 # ---------------------------------------------------------------------
 
 def parse_args():
+    """Read the command-line options (see the help text of each one)."""
 
     parser = argparse.ArgumentParser(
         description=(
-            "Compute empirical diagonal curvature for "
+            "Compute diagonal curvature for "
             "Laplace approximation of an OpenCOOD detector."
         )
     )
@@ -100,16 +105,12 @@ def parse_args():
         default="heads",
         choices=[
             "heads",
-            "last_module",
             "full",
         ],
         help=(
             "Parameters included in the Laplace approximation "
             "(BatchNorm never included). "
             "'heads': cls_head and reg_head (last layer). "
-            "'last_module': last block before the heads + heads "
-            "(F-Cooper / V2VNet / V2X-ViT: shrink_conv; AttFuse: "
-            "backbone.deblocks). "
             "'full': the entire detector."
         ),
     )
@@ -119,7 +120,7 @@ def parse_args():
         type=str,
         help=(
             "Comma-separated module prefixes that override --param_scope, "
-            "e.g. 'backbone.deblocks,backbone.fuse_modules,cls_head,reg_head'. "
+            "e.g. 'shrink_conv,cls_head,reg_head'. "
             "Use the same value in inference_laplace.py."
         ),
     )
@@ -137,13 +138,12 @@ def parse_args():
     parser.add_argument(
         "--curvature",
         default=None,
-        choices=["ggn", "sampled_fisher", "ef"],
+        choices=["ggn", "sampled_fisher"],
         help=(
             "'ggn': exact diagonal generalized Gauss-Newton, heads only "
             "(default for --param_scope heads). 'sampled_fisher': diagonal "
             "Fisher with labels sampled from the model, any scope (default "
-            "otherwise); unbiased estimate of the same GGN. 'ef': empirical "
-            "Fisher of the detector loss (collapses with focal loss)."
+            "otherwise); unbiased estimate of the same GGN."
         ),
     )
 
@@ -208,6 +208,7 @@ def parse_args():
 # ---------------------------------------------------------------------
 
 def resolve_device(device_argument):
+    """Use the given device; else CUDA if there is a GPU; else CPU."""
 
     if device_argument is not None:
         return torch.device(device_argument)
@@ -219,10 +220,12 @@ def resolve_device(device_argument):
 
 
 # ---------------------------------------------------------------------
-# Move nested OpenCOOD batch to device
+# Move a nested OpenCOOD batch to the device
 # ---------------------------------------------------------------------
 
 def move_to_device(data, device):
+    """Move every tensor inside a nested dict / list / tuple (an OpenCOOD
+    batch) to the device. Other values are returned as they are."""
 
     if torch.is_tensor(data):
         return data.to(
@@ -256,11 +259,13 @@ def move_to_device(data, device):
 # ---------------------------------------------------------------------
 
 def main():
+    """Load the trained model, compute F on the training data and save it
+    (steps 1-5 at the top of this file)."""
 
     args = parse_args()
 
-    # Keep the trained MAP directory read-only. All post-hoc Laplace
-    # artifacts are written to a sibling *_laplace directory by default.
+    # Do not write into the training folder. All Laplace files go to a
+    # separate "<model_dir>_laplace" folder by default.
     if args.laplace_dir is None:
         args.laplace_dir = args.model_dir.rstrip(os.sep) + "_laplace"
 
@@ -287,8 +292,8 @@ def main():
         args
     )
 
-    # Curvature is a property of the TRAINING data: make sure the training
-    # dataset is read with the training-domain settings.
+    # F must come from the TRAINING data, so read the data with the training
+    # (OPV2V) settings, even if config.yaml was changed for testing.
     if hypes.get("dataset") != args.train_dataset:
         print(
             f"[Laplace] config dataset '{hypes.get('dataset')}' -> "
@@ -298,11 +303,10 @@ def main():
     print(f"[Laplace] Training data: {hypes['root_dir']}")
 
     # -------------------------------------------------------------
-    # Build TRAINING dataset
+    # Build the TRAINING dataset
     # -------------------------------------------------------------
     #
-    # Curvature must be estimated from training data around the
-    # already-trained MAP solution.
+    # F is computed on training data, at the trained weights.
     # -------------------------------------------------------------
 
     print(
@@ -315,14 +319,14 @@ def main():
         train=True,
     )
 
-    # Per-example gradients are required for the empirical Fisher.
+    # F is summed frame by frame (one frame per batch).
     batch_size = 1
 
     print(
         f"[Laplace] Batch size: {batch_size} (per-example gradients)"
     )
 
-    # OpenCOOD datasets provide their own collate function.
+    # OpenCOOD datasets have their own function to build a batch.
 
     if hasattr(
         train_dataset,
@@ -371,7 +375,7 @@ def main():
     )
 
     # -------------------------------------------------------------
-    # Load trained MAP checkpoint
+    # Load the trained weights
     # -------------------------------------------------------------
 
     print(
@@ -394,21 +398,11 @@ def main():
     )
 
     # -------------------------------------------------------------
-    # Create native OpenCOOD criterion
+    # Choose which weights get uncertainty
     # -------------------------------------------------------------
 
-    print(
-        "\n[Laplace] Creating OpenCOOD loss..."
-    )
-
-    criterion = train_utils.create_loss(
-        hypes
-    )
-
-    # -------------------------------------------------------------
-    # Select Laplace parameter scope
-    # -------------------------------------------------------------
-
+    # Default curvature: the exact GGN only works for the 1x1-conv heads;
+    # bigger scopes use the sampled Fisher.
     param_scope = args.param_scope
     heads_only = param_scope == "heads" and not args.scope_modules
     if args.curvature is None:
@@ -420,7 +414,7 @@ def main():
     )
 
     # -------------------------------------------------------------
-    # Construct Laplace object
+    # Create the Laplace object
     # -------------------------------------------------------------
 
     laplace_model = DiagonalLaplace(
@@ -431,7 +425,7 @@ def main():
     )
 
     # -------------------------------------------------------------
-    # Count selected parameters
+    # Count the selected weights
     # -------------------------------------------------------------
 
     selected_parameter_count = sum(
@@ -463,7 +457,7 @@ def main():
     )
 
     # -------------------------------------------------------------
-    # Compute empirical diagonal curvature
+    # Compute the curvature F
     # -------------------------------------------------------------
 
     def to_device_fn(batch):
@@ -473,6 +467,9 @@ def main():
             device
         )
 
+    # The log-variance limits of variance-network models come from the loss
+    # config, so F uses the same variance as training.
+    # n_data = number of training frames (F is a sum over them).
     loss_args = hypes.get("loss", {}).get("args", {})
     print(f"[Laplace] Curvature: {args.curvature}")
     if args.curvature == "ggn":
@@ -486,7 +483,7 @@ def main():
             logvar_min=loss_args.get("log_var_min", -7.0),
             logvar_max=loss_args.get("log_var_max", 7.0),
         )
-    elif args.curvature == "sampled_fisher":
+    else:
         laplace_model.fit_sampled_fisher_diag(
             train_loader=train_loader,
             to_device_fn=to_device_fn,
@@ -498,17 +495,9 @@ def main():
             logvar_max=loss_args.get("log_var_max", 7.0),
             seed=args.seed,
         )
-    else:
-        laplace_model.fit_empirical_diag(
-            train_loader=train_loader,
-            criterion=criterion,
-            to_device_fn=to_device_fn,
-            max_batches=args.max_batches,
-            n_data=len(train_dataset),
-        )
 
     # -------------------------------------------------------------
-    # Output path
+    # Where to save
     # -------------------------------------------------------------
 
     if args.output is None:

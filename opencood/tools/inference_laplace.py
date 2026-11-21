@@ -1,25 +1,44 @@
 """
-Bayesian inference for OpenCOOD using a diagonal Laplace approximation.
+Test a detector with Laplace uncertainty (step 2 of 2).
 
-Workflow
---------
-1. Load trained MAP OpenCOOD detector.
-2. Load previously computed diagonal curvature.
-3. Construct the Laplace posterior.
-4. Draw posterior weight samples.
-5. Run the detector for each sampled parameter vector.
-6. Aggregate:
-       - classification probabilities
-       - classification epistemic uncertainty
-       - regression predictions
-       - regression uncertainty
-7. Feed posterior-mean predictions into the normal OpenCOOD
-   post-processing/evaluation pipeline.
+Step 1 is compute_laplace.py: it saves the curvature F from the training
+data. This script uses that file. For every test frame it:
+
+1. Builds the posterior (a std for every selected weight) from F.
+   The prior precision P0 is chosen automatically ("--prior_precision auto").
+2. Computes, for every anchor, the mean and variance of the output.
+   There are three ways ("--predictive"):
+
+     glm         Exact formula for the two last layers (default for
+                 --param_scope heads). A head output is
+                 y = W * f + b, so Var[y] = sum(f^2 * std_W^2) + std_b^2.
+     linearized  For the whole network (default for --param_scope full).
+                 The network is approximated by a straight line around the
+                 trained weights. Mean = normal output of the trained model.
+                 Variance is estimated with --num_samples random directions
+                 (Jacobian-vector products, "JVP").
+     sample      Plain Monte Carlo: put random weights in the network, run it
+                 --num_samples times, take mean and variance.
+
+3. Adds the noise (aleatoric) variance if --regression_variance total:
+   noise_var from training for normal models, exp(rm_logvar) for
+   variance-network models.
+4. Runs the normal OpenCOOD post-processing (score threshold, NMS) on the
+   mean output. Each final box keeps the variance of its anchor.
+5. Computes AP / TP / FP (IoU 0.3, 0.5, 0.7), regression ECE and NLL and
+   writes them to <laplace_dir>/eval.yaml. One .npz file per frame is saved
+   for metrics/plot_heatmap.py.
+
+Usage
+-----
+    python opencood/tools/inference_laplace.py \
+        --model_dir opencood/logs/<run> --param_scope heads
+    python opencood/tools/inference_laplace.py \
+        --model_dir opencood/logs/<run> --param_scope full --num_samples 200
 """
 
 import argparse
 import contextlib
-import csv
 import os
 import sys
 
@@ -36,12 +55,12 @@ from opencood.uncertainty.diagonal_laplace import DiagonalLaplace
 from opencood.models.sub_modules import fuse_utils
 from opencood.models.sub_modules import torch_transformation_utils
 from einops import rearrange
-from metrics.calibration_utils import PaperCalibrationAccumulator
+from metrics.calibration_utils import RegressionCalibrationAccumulator
 
 
-from metrics.uncertainty_matching_utils import match_error_uncertainty_pairs
 
 def parse_args():
+    """Read the command-line options (see the help text of each one)."""
 
     parser = argparse.ArgumentParser(
         description="OpenCOOD inference with diagonal Laplace uncertainty."
@@ -77,11 +96,9 @@ def parse_args():
     parser.add_argument(
         "--param_scope",
         default="heads",
-        choices=["heads", "last_module", "full"],
+        choices=["heads", "full"],
         help=(
-            "'heads': cls_head/reg_head (last layer). 'last_module': last "
-            "block before the heads + heads (F-Cooper / V2VNet / V2X-ViT: "
-            "shrink_conv; AttFuse: backbone.deblocks). 'full': the complete "
+            "'heads': cls_head/reg_head (last layer). 'full': the complete "
             "detector. BatchNorm is never included. Must match compute_laplace.py."
         ),
     )
@@ -147,8 +164,7 @@ def parse_args():
             "default for heads. 'linearized': linearised (GLM) predictive "
             "for deeper scopes: mean = MAP output, variance from J*dtheta "
             "(forward-mode JVP) over --num_samples posterior weight samples; "
-            "default for last_module and full (for full, each JVP runs "
-            "through the whole detector). 'sample': plain Monte Carlo through the "
+            "default for full (each JVP runs through the whole detector). 'sample': plain Monte Carlo through the "
             "nonlinear network (weights perturbed in the forward pass)."
         ),
     )
@@ -157,7 +173,10 @@ def parse_args():
         "--num_samples",
         default=20,
         type=int,
-        help="Number of posterior Monte Carlo samples ('sample' mode only).",
+        help=(
+            "Number of samples. 'linearized': JVP samples for the variance; "
+            "'sample': weight samples. Not used by 'glm'."
+        ),
     )
 
     parser.add_argument(
@@ -185,6 +204,7 @@ def parse_args():
 
 
 def resolve_device(device_argument):
+    """Use the given device; else CUDA if there is a GPU; else CPU."""
 
     if device_argument is not None:
         return torch.device(device_argument)
@@ -196,6 +216,7 @@ def resolve_device(device_argument):
 
 
 def move_to_device(data, device):
+    """Move every tensor inside a (nested) OpenCOOD batch to the device."""
 
     if torch.is_tensor(data):
         return data.to(
@@ -229,6 +250,7 @@ def move_to_device(data, device):
 # ==============================================================
 
 def binary_entropy(probability, eps=1e-8):
+    """Entropy of a yes / no probability, -p log p - (1-p) log(1-p), in nats."""
 
     p = probability.clamp(
         min=eps,
@@ -246,12 +268,15 @@ def binary_entropy(probability, eps=1e-8):
 def compute_classification_uncertainty(
     probability_samples,
 ):
+    """
+    Summarise T random class probabilities per anchor (for --predictive sample).
 
-    # probability_samples:
-    #
-    # [T, B, anchors, H, W]
-    #
-    # T = posterior samples
+    Returns the mean probability, its variance, the entropy of the mean
+    ("predictive entropy"), the mean entropy of each run ("expected entropy")
+    and their difference, the mutual information. The mutual information is
+    the model (epistemic) part of the class uncertainty.
+    """
+    # probability_samples has shape [T, B, anchors, H, W], T = number of runs.
 
     mean_probability = probability_samples.mean(
         dim=0
@@ -272,7 +297,7 @@ def compute_classification_uncertainty(
         dim=0
     )
 
-    # Epistemic classification uncertainty.
+    # Model (epistemic) part of the class uncertainty.
     mutual_information = (
         predictive_entropy
         - expected_entropy
@@ -305,6 +330,8 @@ def compute_classification_uncertainty(
 def compute_regression_uncertainty(
     regression_samples,
 ):
+    """Mean, variance and std over the T runs (dim 0) of the box values
+    [T, B, 7A, H, W] (for --predictive sample)."""
 
     mean_regression = regression_samples.mean(
         dim=0
@@ -339,6 +366,8 @@ def probability_to_logit(
     probability,
     eps=1e-6,
 ):
+    """Inverse of sigmoid, sigmoid(logit(p)) == p. OpenCOOD post-processing
+    expects logits, so we turn the mean probability back into a logit."""
 
     p = probability.clamp(
         min=eps,
@@ -360,6 +389,17 @@ def laplace_forward(
     ego_data,
     num_samples,
 ):
+    """
+    Plain Monte Carlo (--predictive sample).
+
+    num_samples times: draw random weights, put them in the detector, run it,
+    and keep sigmoid(psm), rm and (variance-network models) rm_logvar.
+    The trained weights are put back at the end, even after an error.
+
+    Returns a dict with "classification" (see
+    compute_classification_uncertainty), "regression" (mean / variance / std),
+    "logvar_samples" ([T, ...] or None) and the raw samples.
+    """
 
     if num_samples < 1:
         raise ValueError(
@@ -377,7 +417,7 @@ def laplace_forward(
         ):
 
             # --------------------------------------------------
-            # Draw theta ~ q(theta | D)
+            # Draw random weights from the posterior
             # --------------------------------------------------
 
             laplace_model.sample_weights()
@@ -399,14 +439,9 @@ def laplace_forward(
             )
 
             # --------------------------------------------------
-            # Convert logits to probability before averaging.
-            #
-            # IMPORTANT:
-            #
-            #     E[sigmoid(z)] != sigmoid(E[z])
-            #
-            # so Bayesian classification should average the
-            # probabilities from individual posterior samples.
+            # Turn logits into probabilities BEFORE taking the mean.
+            # The mean of sigmoid(z) is not the same as sigmoid of the mean of z,
+            # and the correct Bayesian answer is the mean probability.
             # --------------------------------------------------
 
             classification_probability = (
@@ -423,7 +458,7 @@ def laplace_forward(
                 regression_output.detach()
             )
 
-            # Variance-network models also predict aleatoric variance.
+            # Variance-network models also predict a noise (aleatoric) variance.
             if "rm_logvar" in output_dict:
                 logvar_samples.append(
                     output_dict["rm_logvar"].detach()
@@ -431,9 +466,7 @@ def laplace_forward(
 
     finally:
 
-        # Critical:
-        #
-        # Never leave a posterior sample installed in the detector.
+        # Important: never leave random weights in the detector.
         laplace_model.restore_map_weights()
 
     classification_samples = torch.stack(
@@ -481,24 +514,22 @@ def laplace_forward_glm(
     ego_data,
 ):
     """
-    Exact predictive for a diagonal Laplace posterior on the 1x1-conv heads.
+    Exact mean and variance for a posterior on the two last layers (heads).
 
-    With MAP weights W, b and posterior std s_W, s_b, a head output
-    y = W f + b (f = fused feature at one BEV cell) is Gaussian with
-        mean     = W f + b             (the MAP output)
-        variance = sum_k f_k^2 s_Wk^2 + s_b^2,
-    i.e. a 1x1 convolution of f^2 with s_W^2. This is exact because the heads
-    are linear in their weights (GLM predictive, Laplace Redux 2021), so it
-    replaces weight sampling without any approximation and without sampling
-    noise.
+    A head output at one BEV cell is  y = W * f + b  (f = input feature).
+    With weight std s_W and bias std s_b, y is Gaussian with
+        mean     = W * f + b                 (the normal output)
+        variance = sum_k f_k^2 * s_Wk^2 + s_b^2
+    This is a 1x1 convolution of f^2 with s_W^2. Because y is linear in the
+    weights, the formula is exact: no random sampling is needed
+    (the "GLM predictive", Laplace Redux 2021).
 
-    Classification (all deterministic, from the exact logit variance v):
-    - mean probability: probit approximation sigmoid(mu / sqrt(1 + pi/8 v))
-      (MacKay 1992);
-    - probability variance: delta method (p (1 - p))^2 v, p = sigmoid(mu);
-    - mutual information (epistemic): second-order expansion
-      MI = H(E[p]) - E[H(p)] ~= 0.5 p (1 - p) v  (nats). Checked against
-      4e6-sample Monte Carlo: within 0.5% for v <= 0.01, 5% at v = 0.1.
+    For the class score we turn the logit mean mu and variance v into:
+    - mean probability: sigmoid(mu / sqrt(1 + pi/8 * v))  (MacKay 1992),
+    - probability variance: (p (1 - p))^2 * v,  p = sigmoid(mu),
+    - mutual information (model part): about 0.5 * p (1 - p) * v  (nats).
+      We checked this against a Monte Carlo run with 4 million samples: the
+      error is below 0.5% for v <= 0.01 and about 5% at v = 0.1.
     """
     model = laplace_model.model
     sigma = laplace_model.sigma
@@ -510,6 +541,8 @@ def laplace_forward_glm(
                 "(use --param_scope heads)."
             )
 
+    # One normal forward pass. The hook saves the feature map f that goes
+    # into the heads (cls_head and reg_head get the same input).
     laplace_model.restore_map_weights()
 
     captured = {}
@@ -526,6 +559,8 @@ def laplace_forward_glm(
     feature_sq = captured["feature"] ** 2
 
     def head_variance(prefix):
+        # Var[y_o] = sum over c of f_c^2 * std_W[o,c]^2 + std_b[o]^2,
+        # computed as a 1x1 convolution of f^2 with the weight variances.
         var_w = sigma[prefix + ".weight"] ** 2
         var_b = sigma[prefix + ".bias"] ** 2
         return F.conv2d(feature_sq, var_w) + var_b.view(1, -1, 1, 1)
@@ -554,8 +589,20 @@ def laplace_forward_glm(
 
 
 def _classification_from_logit_moments(logit_mean, logit_var):
-    """Deterministic classification uncertainty from Gaussian logits
-    (same formulas as laplace_forward_glm)."""
+    """
+    Class uncertainty from a Gaussian logit (same formulas as in
+    laplace_forward_glm), without random sampling.
+
+    Parameters
+    ----------
+    logit_mean : Tensor [B, A, H, W]   logit mean mu (normal model output).
+    logit_var  : Tensor [B, A, H, W]   logit variance v.
+
+    Returns
+    -------
+    dict with mean_probability, variance, logit_variance, predictive_entropy,
+    expected_entropy and mutual_information (about 0.5 * p (1-p) * v).
+    """
     mean_probability = torch.sigmoid(
         logit_mean / torch.sqrt(1.0 + (np.pi / 8.0) * logit_var)
     )
@@ -573,98 +620,9 @@ def _classification_from_logit_moments(logit_mean, logit_var):
     }
 
 
-def laplace_forward_linearized(
-    laplace_model,
-    ego_data,
-    num_samples,
-    generator,
-):
-    """
-    Linearised (GLM) predictive for a Laplace posterior on
-    shrink_conv + heads (--param_scope last_module) of F-Cooper. Any other
-    scope or architecture is passed on to laplace_forward_linearized_full.
-
-    The network is linearised in the selected weights around the MAP,
-        f_lin(theta) = f(theta_MAP) + J (theta - theta_MAP),
-    so the predictive mean is exactly the MAP output (detections and AP are
-    unchanged) and the output variance is diag(J Sigma J^T). It is estimated
-    as mean_s (J dtheta_s)^2 with dtheta_s ~ N(0, Sigma), where each J dtheta_s
-    is one forward-mode JVP through the network tail only
-    (shrink_conv -> fusion -> heads); the backbone runs once.
-
-    Plain weight sampling through the nonlinear network ('sample') breaks
-    here: ~95% of the shrink_conv weights are ~0 and weakly determined by the
-    data, so their posterior is the prior (std ~0.05); perturbing all of them
-    at once corrupts the features (AP@0.5 0.462 -> 0.363). The linearised
-    predictive is the standard remedy (Immer et al., AISTATS 2021;
-    Daxberger et al., "Laplace Redux", NeurIPS 2021).
-    """
-    model = laplace_model.model
-    names = laplace_model.param_names
-    tail_modules = ("shrink_conv", "cls_head", "reg_head")
-    fast_tail = (
-        getattr(model, "shrink_flag", False)
-        and not getattr(model, "compression", False)
-        and type(getattr(model, "fusion_net", None)).__name__ == "SpatialFusion"
-    )
-    if not fast_tail or any(n.split(".")[0] not in tail_modules for n in names):
-        # Not an F-Cooper tail scope (scope reaches into the backbone /
-        # pillar encoder, e.g. --param_scope full, or a different
-        # architecture such as AttFuse / V2VNet / V2X-ViT): linearise the
-        # whole detector. Same estimator, one full forward per sample.
-        return laplace_forward_linearized_full(
-            laplace_model, ego_data, num_samples, generator)
-    for n in names:
-        if n.split(".")[0] not in tail_modules:
-            raise ValueError(
-                f"linearized predictive supports scopes within {tail_modules}; "
-                f"got {n}"
-            )
-
-    laplace_model.restore_map_weights()
-
-    captured = {}
-    handle = model.shrink_conv.register_forward_hook(
-        lambda _m, inputs, _o: captured.__setitem__("x", inputs[0].detach())
-    )
-    try:
-        with torch.no_grad():
-            output_dict = model(ego_data)
-    finally:
-        handle.remove()
-
-    x = captured["x"]
-    if type(model.fusion_net).__name__ != "SpatialFusion":
-        raise ValueError("linearized predictive implements F-Cooper max fusion only")
-    # Same as SpatialFusion.forward (max over each sample's CAVs); integer
-    # split sizes because tensor_split with a tensor of indices has no
-    # forward-mode AD support.
-    cav_counts = [int(n) for n in ego_data["record_len"].tolist()]
-
-    def max_fusion(feat):
-        return torch.cat([xx.max(dim=0, keepdim=True)[0]
-                          for xx in torch.split(feat, cav_counts)], dim=0)
-    params = dict(model.named_parameters())
-    primals = {n: params[n].detach() for n in names}
-
-    def sub(prefix, p):
-        return {k[len(prefix) + 1:]: v for k, v in p.items()
-                if k.startswith(prefix + ".")}
-
-    def tail(p):
-        feat = torch.func.functional_call(
-            model.shrink_conv, sub("shrink_conv", p), (x,))
-        fused = max_fusion(feat)
-        psm = torch.func.functional_call(model.cls_head, sub("cls_head", p), (fused,))
-        rm = torch.func.functional_call(model.reg_head, sub("reg_head", p), (fused,))
-        return psm, rm
-
-    return _linearized_result(
-        tail, primals, laplace_model, output_dict, num_samples, generator)
-
-
-# Set once an op without forward-mode AD support is hit (e.g. in a fusion
-# module of a new architecture); later JVPs then use the double-backward trick.
+# Becomes True when the model uses an operation that the fast JVP
+# (torch.func.jvp) does not support. Then the slower double-backward JVP
+# is used for all later frames.
 _FORWARD_AD_UNSUPPORTED = False
 
 _FORWARD_AD_ERROR_HINTS = ("forward ad", "forward-mode", "forward mode", "jvp",
@@ -672,6 +630,8 @@ _FORWARD_AD_ERROR_HINTS = ("forward ad", "forward-mode", "forward mode", "jvp",
 
 
 def _is_forward_ad_error(err):
+    """True if the error means "this operation has no forward-mode support".
+    Any other error is a real bug and is raised again."""
     if isinstance(err, NotImplementedError):
         return True
     message = str(err).lower()
@@ -680,11 +640,13 @@ def _is_forward_ad_error(err):
 
 def _jvp_double_backward(fn, primals, tangents):
     """
-    J·tangent of fn (params dict -> (psm, rm)) at primals with reverse-mode
-    AD only ("double-backward trick"): g(u) = J^T u is linear in u, so
-    d<g(u), v>/du = J v. Works for every op that has a backward; gives the
-    same values as torch.func.jvp, at the cost of a forward and two
-    backward passes.
+    Compute J * tangent using only normal backward passes
+    ("double-backward trick").
+
+    g(u) = J^T u is linear in u, so the gradient of <g(u), v> with respect to
+    u is J v. This works for every operation that has a backward, and gives the
+    same numbers as torch.func.jvp, but needs one forward and two backward
+    passes, so it is slower.
     """
     names = list(primals)
     with torch.enable_grad():
@@ -704,10 +666,34 @@ def _jvp_double_backward(fn, primals, tangents):
 def _linearized_result(fn, primals, laplace_model, output_dict, num_samples,
                        generator):
     """
-    Shared part of the linearised predictive: output variance
-    diag(J Sigma J^T) = E[(J dtheta)^2], dtheta ~ N(0, Sigma), estimated with
-    num_samples forward-mode JVPs of fn (params -> (psm, rm)) at the MAP.
-    The predictive mean is the MAP output (output_dict).
+    Variance of the linearised network: diag(J Sigma J^T).
+
+    J is the Jacobian of the outputs with respect to the selected weights and
+    Sigma is the posterior covariance. If dtheta ~ N(0, Sigma), then
+    J * dtheta ~ N(0, J Sigma J^T). So the mean of (J * dtheta)^2 over many
+    random dtheta is an unbiased estimate of the variance we want.
+    Each dtheta is sigma * N(0, 1), and each J * dtheta is one JVP.
+    The mean output is the normal output of the trained model.
+
+    Parameters
+    ----------
+    fn : callable
+        weights dict -> (psm, rm): the detector as a function of the selected
+        weights.
+    primals : dict
+        Trained values of the selected weights.
+    laplace_model : DiagonalLaplace
+        Gives param_names and the posterior std sigma.
+    output_dict : dict
+        Normal model output (gives the mean and rm_logvar).
+    num_samples : int
+        Number of random directions (JVPs).
+    generator : torch.Generator
+        Random generator with a fixed seed, so results can be repeated.
+
+    Returns
+    -------
+    Same dict as laplace_forward_glm.
     """
     global _FORWARD_AD_UNSUPPORTED
     names = laplace_model.param_names
@@ -722,6 +708,9 @@ def _linearized_result(fn, primals, laplace_model, output_dict, num_samples,
                     generator=generator)
                 for n in names
             }
+            # Fast way first: torch.func.jvp. If the model has an operation it does
+            # not support, switch (for good) to the slower double-backward JVP,
+            # which gives the same numbers.
             if not _FORWARD_AD_UNSUPPORTED:
                 try:
                     _, (t_psm, t_rm) = torch.func.jvp(fn, (primals,), (tangents,))
@@ -760,11 +749,12 @@ def _linearized_result(fn, primals, laplace_model, output_dict, num_samples,
 
 class _GridSampleFixedGrid(torch.autograd.Function):
     """
-    F.grid_sample(x, grid) as a function of x only. The sampling grid comes
-    from the agent poses (no parameters, no tangent), so the map is linear in
-    x: J·t = grid_sample(t, grid), and the backward is its adjoint. PyTorch
-    has neither a forward-mode rule nor a double backward for grid_sampler_2d
-    (V2X-ViT STTF / V2VNet warp_affine); this gives both.
+    F.grid_sample(x, grid) seen as a function of x only.
+
+    The grid comes from the vehicle poses and has no weights, so the output is
+    linear in x: J * t = grid_sample(t, grid). PyTorch has no forward-mode rule
+    and no double backward for grid_sample (used by V2X-ViT and V2VNet to warp
+    features), so this class adds both.
     """
 
     @staticmethod
@@ -787,13 +777,13 @@ class _GridSampleFixedGrid(torch.autograd.Function):
 
     @staticmethod
     def jvp(ctx, x_tangent, grid_tangent, _):
-        # grid is detached by the caller: its tangent is None or zero.
+        # The caller detaches grid, so it has no tangent.
         grid, = ctx.saved_tensors
         return F.grid_sample(x_tangent, grid, **ctx.kwargs)
 
 
 class _GridSampleAdjoint(torch.autograd.Function):
-    """Adjoint (transpose) of _GridSampleFixedGrid; also linear."""
+    """Transpose (adjoint) of _GridSampleFixedGrid; also linear."""
 
     @staticmethod
     def forward(grad_out, grid, x_shape, kwargs):
@@ -825,7 +815,7 @@ class _GridSampleAdjoint(torch.autograd.Function):
 
 
 class _FunctionalWithLinearGridSample:
-    """torch.nn.functional with grid_sample replaced by _GridSampleFixedGrid."""
+    """torch.nn.functional, but grid_sample is replaced by _GridSampleFixedGrid."""
 
     def __getattr__(self, name):
         return getattr(F, name)
@@ -841,26 +831,25 @@ class _FunctionalWithLinearGridSample:
 @contextlib.contextmanager
 def _forward_ad_compatible(model, cav_counts):
     """
-    Temporarily swaps steps that have no forward-mode AD support
-    (torch.func.jvp) for mathematically identical versions. Model files are
-    not changed; the originals are restored on exit.
+    For the duration of a "with" block, replace a few steps that torch.func.jvp
+    cannot handle by versions that give exactly the same numbers. The model
+    files are not changed, and everything is put back at the end.
 
     - PointPillarScatter: the in-place write spatial_feature[:, idx] = pillars
-      becomes the out-of-place zeros(...).index_copy(1, idx, pillars).
-    - regroup of SpatialFusion (F-Cooper), AttFusion (AttFuse, one per
-      backbone scale) and V2VNetFusion (V2VNet): tensor_split with a tensor of indices becomes
-      torch.split with the integer CAV counts of this batch (cav_counts,
-      read from record_len before the transform; reading tensor values
-      inside torch.func.jvp is not allowed).
-    - fuse_utils.regroup (module-level function used by CoBEVT and V2X-ViT to
-      pad every sample to max_cav agents): same split with integer CAV counts,
-      zero padding and mask as the original.
-    - F.grid_sample inside torch_transformation_utils.warp_affine (V2X-ViT
-      STTF, V2VNet): _GridSampleFixedGrid, same values, with a forward-mode
-      rule and a double backward.
-    Any other unsupported op makes torch.func.jvp raise, and
-    _linearized_result then falls back to the double-backward JVP.
+      becomes zeros(...).index_copy(1, idx, pillars) (not in place).
+    - regroup() of SpatialFusion (F-Cooper), AttFusion (AttFuse) and
+      V2VNetFusion (V2VNet): splitting with a tensor of indices becomes
+      torch.split with plain Python numbers (cav_counts = number of vehicles
+      per sample). torch.func.jvp does not allow reading tensor values.
+    - fuse_utils.regroup (used by CoBEVT and V2X-ViT to pad every sample to
+      max_cav vehicles): same split with Python numbers, same zero padding and
+      mask as the original.
+    - F.grid_sample inside torch_transformation_utils.warp_affine (V2X-ViT,
+      V2VNet): replaced by _GridSampleFixedGrid.
+    If some other operation is still not supported, torch.func.jvp raises an
+    error and _linearized_result switches to the double-backward JVP.
     """
+    # Find the modules to patch (only those that exist in this model).
     scatter = getattr(model, "scatter", None)
     if type(scatter).__name__ != "PointPillarScatter":
         scatter = None
@@ -869,6 +858,8 @@ def _forward_ad_compatible(model, cav_counts):
                and hasattr(m, "regroup")]
 
     def scatter_forward(batch_dict):
+        # Copy of PointPillarScatter.forward; only the in-place write is changed
+        # to index_copy.
         pillar_features = batch_dict["pillar_features"]
         coords = batch_dict["voxel_coords"]
         batch_size = coords[:, 0].max().int().item() + 1
@@ -894,6 +885,8 @@ def _forward_ad_compatible(model, cav_counts):
         return batch_dict
 
     def regroup(x, record_len):
+        # Split the vehicle features into one part per sample, using Python
+        # numbers instead of the record_len tensor.
         assert len(cav_counts) == len(record_len)
         return torch.split(x, cav_counts)
 
@@ -902,8 +895,8 @@ def _forward_ad_compatible(model, cav_counts):
     patch_padded = original_padded_regroup is fuse_utils.regroup
 
     def padded_regroup(dense_feature, record_len, max_len):
-        # Same as fuse_utils.regroup: split per sample, zero-pad to max_len
-        # agents, stack as (B, L, C, H, W), mask 1 = real agent.
+        # Same as fuse_utils.regroup: split per sample, pad with zeros up to
+        # max_len vehicles, stack as (B, L, C, H, W); mask 1 = real vehicle.
         assert len(cav_counts) == len(record_len)
         features, mask = [], []
         for feature in torch.split(dense_feature, cav_counts):
@@ -915,6 +908,8 @@ def _forward_ad_compatible(model, cav_counts):
         features = rearrange(torch.cat(features, dim=0), "b (l c) h w -> b l c h w", l=max_len)
         return features, torch.tensor(mask, device=features.device)
 
+    # Put the patches in place. The finally block removes them again, so the
+    # model is unchanged afterwards.
     if scatter is not None:
         scatter.forward = scatter_forward
     for fusion in fusions:
@@ -934,20 +929,35 @@ def _forward_ad_compatible(model, cav_counts):
         torch_transformation_utils.F = F
 
 
-def laplace_forward_linearized_full(
+def laplace_forward_linearized(
     laplace_model,
     ego_data,
     num_samples,
     generator,
 ):
     """
-    Linearised (GLM) predictive when the Laplace scope reaches into the
-    backbone / pillar encoder (--param_scope full). Same estimator as
-    laplace_forward_linearized, but each JVP runs through the whole detector
-    (F-Cooper: pillar encoder -> scatter -> backbone -> shrink_conv -> fusion
-    -> heads; any other architecture: its own complete forward pass),
-    so it costs about one extra forward pass per sample.
+    Linearised predictive for the whole network (--param_scope full).
+
+    Near the trained weights the network is treated as a straight line:
+        f(theta) ~ f(theta_MAP) + J (theta - theta_MAP).
+    So the mean output is exactly the normal output (detections and AP do not
+    change), and the variance is diag(J Sigma J^T). It is estimated with
+    num_samples JVPs; one JVP costs about one extra forward pass.
+
+    Why not plain sampling ('sample')? When many weights of the whole network
+    are changed at random at the same time, the features break and the
+    detections get worse. The linearised version avoids this (Immer et al.,
+    AISTATS 2021; Daxberger et al., "Laplace Redux", NeurIPS 2021).
+
+    Parameters
+    ----------
+    laplace_model : DiagonalLaplace with the posterior already set.
+    ego_data : dict, the "ego" part of the test batch.
+    num_samples : int, number of JVPs (thesis: 200 for F-Cooper and AttFuse,
+        20 for CoBEVT because it is slow).
+    generator : torch.Generator for the random directions.
     """
+    # Normal forward pass -> mean output (and rm_logvar for VN models).
     model = laplace_model.model
     laplace_model.restore_map_weights()
     with torch.no_grad():
@@ -957,6 +967,8 @@ def laplace_forward_linearized_full(
     params = dict(model.named_parameters())
     primals = {n: params[n].detach() for n in names}
 
+    # The detector as a function of the selected weights only (the other
+    # weights keep their values). torch.func.jvp needs this form.
     def full(p):
         out = torch.func.functional_call(model, p, (ego_data,))
         return out["psm"], out["rm"]
@@ -968,18 +980,18 @@ def laplace_forward_linearized_full(
 
 
 # ==============================================================
-# Aleatoric (observation-noise) variance
+# Noise (aleatoric) variance
 # ==============================================================
 
 def aleatoric_variance(laplace_result, laplace_model, reg_shape,
                        logvar_min, logvar_max):
     """
-    Aleatoric variance in the dense rm layout [B, 7*A, H, W].
+    Noise (aleatoric) variance in the rm layout [B, 7*A, H, W].
 
-    Variance-network model: mean over posterior samples of exp(rm_logvar),
-    clamped exactly like in training. Otherwise: the homoscedastic
-    per-dimension noise estimated from MAP training residuals.
-    Returns None if neither is available.
+    Variance-network model: exp(rm_logvar), with the same limits as in
+    training (mean over runs if there are several). Other models: noise_var,
+    the noise of each box value measured on training data.
+    Returns None if neither exists.
     """
     logvar_samples = laplace_result["logvar_samples"]
     if logvar_samples is not None:
@@ -991,18 +1003,23 @@ def aleatoric_variance(laplace_result, laplace_model, reg_shape,
     if noise_var is None:
         return None
 
-    # rm channels are anchor-major: channel = anchor * 7 + dim
+    # rm channel = anchor * 7 + box value
     n_anchor = reg_shape[1] // 7
     return noise_var.repeat(n_anchor).view(1, -1, 1, 1).expand(reg_shape)
 
 
 # ==============================================================
-# Build OpenCOOD-compatible posterior-mean output
+# Make a normal OpenCOOD output from the mean
 # ==============================================================
 
 def build_bayesian_output(
     laplace_result,
 ):
+    """
+    Put the mean output into a normal OpenCOOD dict {"psm": logits,
+    "rm": box values}, so the normal OpenCOOD post-processing (score
+    threshold, NMS) can make the final boxes.
+    """
 
     mean_probability = (
         laplace_result[
@@ -1020,19 +1037,8 @@ def build_bayesian_output(
         ]
     )
 
-    # OpenCOOD postprocessor expects psm to contain logits.
-    #
-    # We have the posterior predictive probability:
-    #
-    #     p_bar = E_q[sigmoid(z_theta)]
-    #
-    # Therefore construct an equivalent logit:
-    #
-    #     logit(p_bar)
-    #
-    # such that:
-    #
-    #     sigmoid(logit(p_bar)) = p_bar
+    # OpenCOOD post-processing expects logits in psm, but we have the mean
+    # probability p_bar. So we pass logit(p_bar); sigmoid(logit(p_bar)) = p_bar.
 
     bayesian_psm = probability_to_logit(
         mean_probability
@@ -1048,12 +1054,12 @@ def build_bayesian_output(
 
 
 # ==============================================================
-# Evaluation helpers (kept aligned with MC/VN protocol)
+# Evaluation helpers (same as in the MC / VN scripts)
 # ==============================================================
 
 
 def box_centers(box_tensor):
-    """Center of OpenCOOD corner boxes [N,8,3]."""
+    """Centre of each OpenCOOD corner box [N, 8, 3]."""
     return box_tensor.mean(dim=1).detach().cpu().numpy()
 
 
@@ -1062,19 +1068,21 @@ def box_centers(box_tensor):
 # ==============================================================
 
 def main():
+    """Build the posterior, run it on every V2V4Real test frame and write
+    eval.yaml and one npz file per frame (see the top of this file)."""
 
     args = parse_args()
 
-    # The original training directory is only used to load config/MAP weights.
-    # Laplace artifacts live in a separate sibling directory.
+    # The training folder is only read (config and trained weights).
+    # All Laplace files go to a separate folder next to it.
     if args.laplace_dir is None:
         args.laplace_dir = args.model_dir.rstrip(os.sep) + "_laplace"
 
     args.laplace_dir = os.path.abspath(args.laplace_dir)
     os.makedirs(args.laplace_dir, exist_ok=True)
 
-    # Create standard locations now so later evaluation/visualization code can
-    # write there without polluting the original training directory.
+    # Make the output folders now, so nothing is written into the training
+    # folder.
     for subdir in ("results", "uncertainty", "npy"):
         os.makedirs(os.path.join(args.laplace_dir, subdir), exist_ok=True)
 
@@ -1138,7 +1146,7 @@ def main():
     )
 
     # ----------------------------------------------------------
-    # MAP detector
+    # Trained detector
     # ----------------------------------------------------------
 
     print(
@@ -1168,6 +1176,8 @@ def main():
     # Parameter scope
     # ----------------------------------------------------------
 
+    # Default: "glm" for the heads (exact there), "linearized" for anything
+    # bigger ("glm" is only exact when the output is linear in the weights).
     param_scope = args.param_scope
     heads_only = param_scope == "heads" and not args.scope_modules
     if args.predictive is None:
@@ -1191,7 +1201,7 @@ def main():
     )
 
     # ----------------------------------------------------------
-    # Load curvature
+    # Load the curvature file
     # ----------------------------------------------------------
 
     if args.laplace_path is None:
@@ -1220,7 +1230,7 @@ def main():
     )
 
     # ----------------------------------------------------------
-    # Construct posterior
+    # Build the posterior
     # ----------------------------------------------------------
 
     if args.prior_precision == "auto":
@@ -1236,6 +1246,7 @@ def main():
         prior_precision=prior_precision,
     )
 
+    # Same log-variance limits as in training (only for VN models).
     loss_args = hypes.get("loss", {}).get("args", {})
     logvar_min = loss_args.get("log_var_min", -7.0)
     logvar_max = loss_args.get("log_var_max", 7.0)
@@ -1259,28 +1270,21 @@ def main():
         )
 
     # ----------------------------------------------------------
-    # Evaluation state
+    # Counters for the evaluation
     # ----------------------------------------------------------
 
     cav_lidar_range = hypes["postprocess"]["anchor_args"]["cav_lidar_range"]
     result_stat = {0.5: {"tp": [], "fp": [], "gt": 0},
-                   0.3: {"tp": [], "fp": [], "gt": 0}}
-    result_stat_short = {0.5: {"tp": [], "fp": [], "gt": 0},
-                         0.3: {"tp": [], "fp": [], "gt": 0}}
-    result_stat_middle = {0.5: {"tp": [], "fp": [], "gt": 0},
-                          0.3: {"tp": [], "fp": [], "gt": 0}}
-    result_stat_long = {0.5: {"tp": [], "fp": [], "gt": 0},
-                        0.3: {"tp": [], "fp": [], "gt": 0}}
+                   0.3: {"tp": [], "fp": [], "gt": 0},
+                   0.7: {"tp": [], "fp": [], "gt": 0}}
 
-    prediction_errors = []
-    prediction_variances = []
-    # Feng et al. paper-style dense classification + marginal regression ECE.
-    paper_calibration = PaperCalibrationAccumulator(n_cls_bins=10, n_reg_levels=10)
+    # Regression ECE + NLL on positive anchors (encoded box values).
+    reg_calibration = RegressionCalibrationAccumulator(n_reg_levels=10)
     visualization_npz_dir = os.path.join(args.laplace_dir, "visualization_npz_laplace")
     os.makedirs(visualization_npz_dir, exist_ok=True)
 
     # ----------------------------------------------------------
-    # Evaluation
+    # Loop over the test set
     # ----------------------------------------------------------
 
     for batch_idx, batch_data in enumerate(
@@ -1297,7 +1301,7 @@ def main():
         ]
 
         # ------------------------------------------------------
-        # Bayesian forward pass
+        # Mean and variance of every anchor output
         # ------------------------------------------------------
 
         if args.predictive == "glm":
@@ -1320,7 +1324,7 @@ def main():
             )
 
         # ------------------------------------------------------
-        # Posterior predictive mean in normal OpenCOOD format
+        # Mean output in normal OpenCOOD format
         # ------------------------------------------------------
 
         bayesian_output = (
@@ -1357,6 +1361,8 @@ def main():
             "variance"
         ]
 
+        # Total variance = model part (Laplace) + noise part.
+        # This is the variance that ECE and NLL score.
         reg_variance = epistemic_reg_variance
         if args.regression_variance == "total":
             aleatoric = aleatoric_variance(
@@ -1373,40 +1379,26 @@ def main():
                 warned_no_aleatoric = True
 
         # ------------------------------------------------------
-        # Paper-style calibration: dense classification labels and
-        # positive-anchor encoded regression targets. No 2 m matching.
+        # Regression ECE + NLL against the encoded targets of positive anchors.
         # ------------------------------------------------------
-        paper_calibration.update(
-            cls_prob=result["classification"]["mean_probability"],
+        reg_calibration.update(
             reg_mean=result["regression"]["mean"],
             reg_var=reg_variance,
             batch_data=batch_data,
         )
 
         # ------------------------------------------------------
-        # Standard OpenCOOD post-processing of posterior mean
+        # Normal OpenCOOD post-processing of the mean output
         # ------------------------------------------------------
-        # The total regression variance is carried through the same
-        # thresholding / NMS / range filter as the boxes, so each final box
-        # gets the variance of the anchor that produced it (same protocol as
-        # inference_vn.py). Boxes and scores are identical to post_process.
+        # The variance goes through the same score threshold / NMS / range filter
+        # as the boxes, so each final box keeps the variance of its anchor (same
+        # as inference_vn.py). Boxes and scores are the same as post_process gives.
         output_dict_mean = {"ego": dict(bayesian_output, rm_var=reg_variance)}
         pred_box_tensor, pred_score, pred_var_tensor, gt_box_tensor = \
             test_dataset.post_process_with_variance(batch_data, output_dict_mean)
 
         # ------------------------------------------------------
-        # Regression uncertainty-quality pairs.
-        # Shared one-to-one AP-style BEV-IoU matching (IoU >= 0.5).
-        # ------------------------------------------------------
-        match_result = match_error_uncertainty_pairs(
-            pred_box_tensor, pred_score, pred_var_tensor, gt_box_tensor,
-            iou_threshold=0.5,
-            anchor_args=hypes["postprocess"]["anchor_args"])
-        prediction_errors.extend(match_result["errors_m"].tolist())
-        prediction_variances.extend(match_result["uncertainties"].tolist())
-
-        # ------------------------------------------------------
-        # Standardized per-frame NPZ for plot_heatmap.py
+        # One npz file per frame, for plot_heatmap.py
         # ------------------------------------------------------
         pcd = batch_data["ego"].get("origin_lidar", [np.empty((0, 4), dtype=np.float32)])[0]
         if torch.is_tensor(pcd):
@@ -1442,24 +1434,11 @@ def main():
         )
 
         # ------------------------------------------------------
-        # AP evaluation. Use the baseline/VN dictionary convention here:
-        # IoU 0.3 and 0.5, including the same distance ranges.
+        # AP / TP / FP at IoU 0.3, 0.5 and 0.7 (same as baseline / VN / MC).
         # ------------------------------------------------------
-        for thr in (0.5, 0.3):
+        for thr in (0.5, 0.3, 0.7):
             eval_utils.caluclate_tp_fp(
                 pred_box_tensor, pred_score, gt_box_tensor, result_stat, thr
-            )
-            eval_utils.caluclate_tp_fp(
-                pred_box_tensor, pred_score, gt_box_tensor, result_stat_short, thr,
-                left_range=0, right_range=30
-            )
-            eval_utils.caluclate_tp_fp(
-                pred_box_tensor, pred_score, gt_box_tensor, result_stat_middle, thr,
-                left_range=30, right_range=50
-            )
-            eval_utils.caluclate_tp_fp(
-                pred_box_tensor, pred_score, gt_box_tensor, result_stat_long, thr,
-                left_range=50, right_range=100
             )
 
         if batch_idx % 50 == 0:
@@ -1467,24 +1446,8 @@ def main():
                 f"[Laplace] Processed {batch_idx + 1}/{len(test_loader)}"
             )
 
-    # ----------------------------------------------------------
-    # Save the same metric CSV protocol as MC/VN
-    # ----------------------------------------------------------
-    err_var_csv = os.path.join(args.laplace_dir, "error_vs_variance_laplace.csv")
-    with open(err_var_csv, "w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["error_m", "mean_variance"])
-        writer.writerows(zip(prediction_errors, prediction_variances))
-    print(f"[Laplace] Saved {len(prediction_errors)} matched error/variance pairs: {err_var_csv}")
-
-    # Canonical paper-style classification + regression ECE.
-    paper_calibration.save(args.laplace_dir, "diagonal_laplace")
-
-    # Standard OpenCOOD AP summaries, kept inside laplace_dir.
-    eval_utils.eval_final_results(result_stat, args.laplace_dir)
-    eval_utils.eval_final_results(result_stat_short, args.laplace_dir, "short")
-    eval_utils.eval_final_results(result_stat_middle, args.laplace_dir, "middle")
-    eval_utils.eval_final_results(result_stat_long, args.laplace_dir, "long")
+    eval_utils.eval_final_results(result_stat, args.laplace_dir,
+                                  reg_calibration.summary())
 
     print(
         "\n[Laplace] Inference complete."

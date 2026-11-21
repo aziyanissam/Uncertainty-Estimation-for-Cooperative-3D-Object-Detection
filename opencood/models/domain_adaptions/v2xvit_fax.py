@@ -38,7 +38,6 @@ class V2XViTFax(PointPillarTransformer):
 
             # ===== Backbone =====
             batch_dict = self.pillar_vfe(batch_dict)
-            print("did you go here")
             batch_dict = self.scatter(batch_dict)
             batch_dict = self.backbone(batch_dict)
 

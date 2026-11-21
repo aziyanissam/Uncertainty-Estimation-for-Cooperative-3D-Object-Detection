@@ -1,3 +1,25 @@
+"""
+F-Cooper with a variance network (thesis methods "VN beta-NLL" and
+"VN Energy Score").
+
+The model in short:
+  LiDAR points -> PillarVFE (features of small vertical columns, "pillars")
+  -> PointPillarScatter (pillars -> 2-D bird's-eye-view (BEV) image)
+  -> 2-D CNN backbone -> fusion of the vehicles -> 1x1-conv heads
+  (cls_head: one score per anchor, reg_head: 7 box values per anchor).
+Fusion: for every BEV cell, take the maximum over the vehicles (SpatialFusion).
+
+Only change from the normal F-Cooper: one extra 1x1-conv head,
+``reg_var_head``, next to reg_head. For each of the 7 box values of every
+anchor it predicts a log-variance s = log(sigma^2), i.e. how noisy that value
+is (aleatoric uncertainty). Its weights start at 0 and its bias at -2, so at
+the start every variance is exp(-2) ~ 0.14. It is trained by
+point_pillar_VN_loss_NLL.py (beta-NLL) or point_pillar_VN_loss_ES.py
+(Energy Score) and used at test time by opencood/tools/inference_vn.py.
+
+Output: {'psm': [B, A, H, W], 'rm': [B, 7A, H, W],
+          'rm_logvar': [B, 7A, H, W]  (same layout as rm)}.
+"""
 import torch
 import torch.nn as nn
 
@@ -11,18 +33,20 @@ from opencood.models.sub_modules.f_cooper_fuse import SpatialFusion
 
 
 class PointPillarFCooperVN(nn.Module):
+    """F-Cooper with variance head; see the module docstring."""
+
     def __init__(self, args):
         super(PointPillarFCooperVN, self).__init__()
 
         self.max_cav = args['max_cav']
-        # PIllar VFE
+        # Pillar feature encoder
         self.pillar_vfe = PillarVFE(args['pillar_vfe'],
                                     num_point_features=4,
                                     voxel_size=args['voxel_size'],
                                     point_cloud_range=args['lidar_range'])
         self.scatter = PointPillarScatter(args['point_pillar_scatter'])
         self.backbone = BaseBEVBackbone(args['base_bev_backbone'], 64)
-        # used to downsample the feature map for efficient computation
+        # optional layer that makes the feature map smaller (faster)
         self.shrink_flag = False
         if 'shrink_header' in args:
             self.shrink_flag = True
@@ -41,12 +65,14 @@ class PointPillarFCooperVN(nn.Module):
                                   kernel_size=1)
         self.reg_var_head = nn.Conv2d(128 * 2, 7 * args['anchor_number'], kernel_size=1)
 
+        # Start with a constant log-variance of -2 (sigma^2 ~ 0.14) for every
+        # anchor, so early training is stable.
         nn.init.constant_(self.reg_var_head.weight, 0.0)
         nn.init.constant_(self.reg_var_head.bias, -2.0)
 
-        # Optional: train the variance head on detached features, so the
-        # uncertainty loss cannot change the shared backbone (detection
-        # training then equals the baseline). Default off = old behaviour.
+        # Optional (detach_var_input): give the variance head a detached copy
+        # of the features, so its loss cannot change the shared backbone.
+        # Default: off.
         self.detach_var_input = args.get('detach_var_input', False)
 
         if args['backbone_fix']:
@@ -54,7 +80,7 @@ class PointPillarFCooperVN(nn.Module):
 
     def backbone_fix(self):
         """
-        Fix the parameters of backbone during finetune on timedelay。
+        Freeze the backbone and head weights (used for fine-tuning).
         """
         for p in self.pillar_vfe.parameters():
             p.requires_grad = False
@@ -81,13 +107,28 @@ class PointPillarFCooperVN(nn.Module):
             p.requires_grad = False
 
     def forward(self, data_dict):
+        """
+        Run the detector on one batch.
+
+        Parameters
+        ----------
+        data_dict : dict
+            The "ego" part of an OpenCOOD batch: processed_lidar
+            (voxel_features, voxel_coords, voxel_num_points), record_len
+            (number of vehicles per sample) and the pose inputs.
+
+        Returns
+        -------
+        dict with 'psm', 'rm' and 'rm_logvar'. The log-variance is not
+        limited here; the loss and the test scripts apply the limits.
+        """
         voxel_features = data_dict['processed_lidar']['voxel_features']
         voxel_coords = data_dict['processed_lidar']['voxel_coords']
         voxel_num_points = data_dict['processed_lidar']['voxel_num_points']
         record_len = data_dict['record_len']
         spatial_correction_matrix = data_dict['spatial_correction_matrix']
 
-        # B, max_cav, 3(dt dv infra), 1, 1
+        # shape: B, max_cav, 3 (time delay, velocity, infra flag), 1, 1
 
         prior_encoding =\
             data_dict['prior_encoding'].unsqueeze(-1).unsqueeze(-1)
@@ -103,10 +144,10 @@ class PointPillarFCooperVN(nn.Module):
         batch_dict = self.backbone(batch_dict)
 
         spatial_features_2d = batch_dict['spatial_features_2d']
-        # downsample feature to reduce memory
+        # make the feature map smaller to save memory
         if self.shrink_flag:
             spatial_features_2d = self.shrink_conv(spatial_features_2d)
-        # compressor
+        # optional feature compression
         if self.compression:
             spatial_features_2d = self.naive_compressor(spatial_features_2d)
 
@@ -115,6 +156,7 @@ class PointPillarFCooperVN(nn.Module):
         psm = self.cls_head(fused_feature)
         rm = self.reg_head(fused_feature)
         var_input = fused_feature.detach() if self.detach_var_input else fused_feature
+        # Log-variance per box parameter (same layout as rm: channel = a*7 + d).
         rm_logvar = self.reg_var_head(var_input)
 
         output_dict = {'psm': psm, 'rm': rm, 'rm_logvar': rm_logvar}
