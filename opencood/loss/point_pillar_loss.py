@@ -74,6 +74,10 @@ class PointPillarLoss(nn.Module):
 
         self.cls_weight = args['cls_weight']
         self.reg_coe = args['reg']
+        # neg_all_non_pos: True = OpenCOOD rule, every anchor that is not
+        # positive counts as negative (also the IoU 0.45-0.6 "ignore" band).
+        # False (default) = V2V4Real rule, only anchors in neg_equal_one.
+        self.neg_all_non_pos = args.get('neg_all_non_pos', False)
         self.loss_dict = {}
 
     def forward(self, output_dict, target_dict):
@@ -96,7 +100,10 @@ class PointPillarLoss(nn.Module):
             box_cls_labels_neg.view(psm.shape[0], -1).contiguous()
 
         positives = box_cls_labels > 0
-        negatives = box_cls_labels_neg > 0
+        if self.neg_all_non_pos:
+            negatives = box_cls_labels == 0
+        else:
+            negatives = box_cls_labels_neg > 0
 
         negative_cls_weights = negatives * 1.0
         cls_weights = (negative_cls_weights + 1.0 * positives).float()

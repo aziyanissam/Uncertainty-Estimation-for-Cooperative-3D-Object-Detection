@@ -423,7 +423,8 @@ def project_world_objects(object_dict,
                           output_dict,
                           transformation_matrix,
                           lidar_range,
-                          order):
+                          order,
+                          min_num_corners=2):
     """
     Project the objects under world coordinates into another coordinate
     based on the provided extrinsic.
@@ -444,6 +445,10 @@ def project_world_objects(object_dict,
 
     order : str
         'lwh' or 'hwl'
+
+    min_num_corners : int
+        A box is kept if at least this many of its 8 corners are inside
+        lidar_range. 2 = V2V4Real rule (default), 8 = OpenCOOD rule.
     """
     for object_id, object_content in object_dict.items():
         location = object_content['location']
@@ -482,7 +487,7 @@ def project_world_objects(object_dict,
         bbx_lidar, _ = mask_boxes_outside_range_numpy(bbx_lidar,
                                                       lidar_range,
                                                       order,
-                                                      2)
+                                                      min_num_corners)
 
         if bbx_lidar.shape[0] > 0:
             output_dict.update({object_id: {'coord': bbx_lidar,

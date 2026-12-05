@@ -20,7 +20,7 @@ import open3d as o3d
 from torch.utils.data import DataLoader
 
 import opencood.hypes_yaml.yaml_utils as yaml_utils
-from opencood.tools import train_utils, infrence_utils
+from opencood.tools import train_utils, infrence_utils, extra_gt
 from opencood.data_utils.datasets import build_dataset
 from opencood.visualization import vis_utils
 from opencood.utils import eval_utils
@@ -47,6 +47,7 @@ def test_parser():
     parser.add_argument('--isSim', action='store_true',
                         help='whether to save prediction and gt result'
                              'in npy file')
+    extra_gt.add_argument(parser)
     opt = parser.parse_args()
     return opt
 
@@ -72,6 +73,9 @@ def main():
                              shuffle=False,
                              pin_memory=False,
                              drop_last=False)
+
+    second_gt = (extra_gt.ExtraGT(hypes, opt.extra_gt_dir, opt.model_dir, opencood_dataset)
+                 if opt.extra_gt_dir else None)
 
     print('Creating Model')
     model = train_utils.create_model(hypes)
@@ -112,6 +116,8 @@ def main():
         with torch.no_grad():
             torch.cuda.synchronize()
             batch_data = train_utils.to_device(batch_data, device)
+            if second_gt is not None:
+                second_gt.next_frame(batch_data, device)
             if opt.fusion_method == 'nofusion':
                 pred_box_tensor, pred_score, gt_box_tensor = \
                     infrence_utils.inference_no_fusion(batch_data,
@@ -136,21 +142,11 @@ def main():
                 raise NotImplementedError('Only early, late and intermediate'
                                           'fusion is supported.')
             # count TP / FP for AP
-            eval_utils.caluclate_tp_fp(pred_box_tensor,
-                                       pred_score,
-                                       gt_box_tensor,
-                                       result_stat,
-                                       0.5)
-            eval_utils.caluclate_tp_fp(pred_box_tensor,
-                                       pred_score,
-                                       gt_box_tensor,
-                                       result_stat,
-                                       0.3)
-            eval_utils.caluclate_tp_fp(pred_box_tensor,
-                                       pred_score,
-                                       gt_box_tensor,
-                                       result_stat,
-                                       0.7)
+            for iou in (0.5, 0.3, 0.7):
+                eval_utils.caluclate_tp_fp(pred_box_tensor, pred_score,
+                                           gt_box_tensor, result_stat, iou)
+            if second_gt is not None:
+                second_gt.score(pred_box_tensor, pred_score)
             if opt.save_npy:
                 npy_save_path = os.path.join(opt.model_dir, 'npy')
                 if not os.path.exists(npy_save_path):
@@ -211,6 +207,8 @@ def main():
                 time.sleep(0.001)
 
     eval_utils.eval_final_results(result_stat, opt.model_dir)
+    if second_gt is not None:
+        second_gt.finish()
     if opt.show_sequence:
         vis.destroy_window()
 

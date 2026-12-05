@@ -1,0 +1,63 @@
+waiting for training to finish: Wed Dec  2 07:53:37 AM UTC 2026
+training finished: EXIT CODE 0  Wed Dec  2 08:43:38 AM UTC 2026
+/data/s2/aziya_master/V2V4Real/opencood/models/base_transformer.py:201: FutureWarning: `nn.init.xavier_uniform` is now deprecated in favor of `nn.init.xavier_uniform_`.
+  torch.nn.init.xavier_uniform(self.relation_att)
+/data/s2/aziya_master/V2V4Real/opencood/models/base_transformer.py:202: FutureWarning: `nn.init.xavier_uniform` is now deprecated in favor of `nn.init.xavier_uniform_`.
+  torch.nn.init.xavier_uniform(self.relation_msg)
+/data/s2/aziya_master/V2V4Real/opencood/tools/det_val_loss.py:54: FutureWarning: You are using `torch.load` with `weights_only=False` (the current default value), which uses the default pickle module implicitly. It is possible to construct malicious pickle data which will execute arbitrary code during unpickling (See https://github.com/pytorch/pytorch/blob/main/SECURITY.md#untrusted-models for more details). In a future release, the default value for `weights_only` will be flipped to `True`. This limits the functions that could be executed during unpickling. Arbitrary objects will no longer be allowed to be loaded via this mode unless they are explicitly allowlisted by the user via `torch.serialization.add_safe_globals`. We recommend you start setting `weights_only=True` for any use case where you don't have full control of the loaded file. Please open an issue on GitHub for any issues related to this experimental feature.
+  model.load_state_dict(torch.load(path, map_location='cpu'))
+too many cavs
+too many cavs
+31,0.254526,0.111042,0.143483,0.254526
+/data/s2/aziya_master/V2V4Real/opencood/tools/det_val_loss.py:54: FutureWarning: You are using `torch.load` with `weights_only=False` (the current default value), which uses the default pickle module implicitly. It is possible to construct malicious pickle data which will execute arbitrary code during unpickling (See https://github.com/pytorch/pytorch/blob/main/SECURITY.md#untrusted-models for more details). In a future release, the default value for `weights_only` will be flipped to `True`. This limits the functions that could be executed during unpickling. Arbitrary objects will no longer be allowed to be loaded via this mode unless they are explicitly allowlisted by the user via `torch.serialization.add_safe_globals`. We recommend you start setting `weights_only=True` for any use case where you don't have full control of the loaded file. Please open an issue on GitHub for any issues related to this experimental feature.
+  model.load_state_dict(torch.load(path, map_location='cpu'))
+32,0.260016,0.113437,0.146579,0.260016
+33,0.265475,0.112768,0.152707,0.265475
+34,0.262626,0.111405,0.151221,0.262626
+35,0.272168,0.122273,0.149895,0.272168
+36,0.273057,0.115507,0.157550,0.273057
+37,0.284668,0.112870,0.171798,0.284668
+38,0.279710,0.111895,0.167815,0.279710
+39,0.302909,0.113623,0.189286,0.302909
+40,0.290129,0.113528,0.176600,0.290129
+41,0.296103,0.112352,0.183751,0.296103
+42,0.301326,0.111642,0.189684,0.301326
+43,0.309573,0.117408,0.192165,0.309573
+44,0.308321,0.112864,0.195457,0.308321
+45,0.307661,0.118611,0.189050,0.307661
+46,0.325142,0.114549,0.210592,0.325142
+47,0.316256,0.118689,0.197567,0.316256
+48,0.322599,0.116244,0.206355,0.322599
+49,0.334409,0.116201,0.218208,0.334409
+50,0.340427,0.119066,0.221362,0.340427
+51,0.368042,0.113022,0.255020,0.368042
+52,0.390322,0.112970,0.277352,0.390322
+53,0.413964,0.114575,0.299388,0.413964
+54,0.412712,0.113045,0.299667,0.412712
+55,0.407633,0.112499,0.295134,0.407633
+56,0.419442,0.113680,0.305762,0.419442
+57,0.430483,0.112842,0.317640,0.430483
+58,0.438544,0.113042,0.325502,0.438544
+59,0.457427,0.113755,0.343672,0.457427
+60,0.451700,0.113718,0.337982,0.451700
+best epoch: 31  Wed Dec  2 03:00:24 PM UTC 2026
+V2V4Real inference: Wed Dec  2 03:00:24 PM UTC 2026
+  exit 0
+ap_30: 0.3822615719695787
+ap_50: 0.3523606098509815
+ap_70: 0.09966251268120523
+fp_30: 4012
+fp_50: 4612
+fp_70: 11725
+tp_30: 15035
+tp_50: 14435
+tp_70: 7322
+UrbanIng-V2X inference: Wed Dec  2 03:07:14 PM UTC 2026
+  exit 1
+cp: cannot stat '/data/s3/aziya_master_workspace/urbaning_v2x/eval_metrics5/v2xvit_ocd_recipe_base/eval.yaml': No such file or directory
+cp: cannot stat '/data/s3/aziya_master_workspace/urbaning_v2x/eval_metrics5/v2xvit_ocd_recipe_base/extra_gt_test_no_2w/eval.yaml': No such file or directory
+label set B (main):
+cat: opencood/logs/eval_final_urbaning_v2x/v2xvit_ocd_recipe_best_ep31/eval.yaml: No such file or directory
+label set A (with 2w):
+cat: opencood/logs/eval_final_urbaning_v2x/v2xvit_ocd_recipe_best_ep31/eval_with_2w.yaml: No such file or directory
+ALL DONE Wed Dec  2 03:14:56 PM UTC 2026

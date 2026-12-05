@@ -49,7 +49,7 @@ from torch.utils.data import DataLoader
 
 from opencood.data_utils.datasets import build_dataset
 from opencood.hypes_yaml.yaml_utils import load_yaml
-from opencood.tools import train_utils
+from opencood.tools import train_utils, extra_gt
 from opencood.utils import eval_utils
 from opencood.uncertainty.diagonal_laplace import DiagonalLaplace
 from opencood.models.sub_modules import fuse_utils
@@ -199,6 +199,8 @@ def parse_args():
         default=4,
         type=int,
     )
+
+    extra_gt.add_argument(parser)
 
     return parser.parse_args()
 
@@ -1145,6 +1147,11 @@ def main():
         drop_last=False,
     )
 
+    # Optional second label set, scored on the same predictions (one pass).
+    second_gt = (extra_gt.ExtraGT(hypes, args.extra_gt_dir, args.laplace_dir, test_dataset,
+                                  num_workers=args.num_workers)
+                 if args.extra_gt_dir else None)
+
     # ----------------------------------------------------------
     # Trained detector
     # ----------------------------------------------------------
@@ -1295,6 +1302,8 @@ def main():
             batch_data,
             device,
         )
+        if second_gt is not None:
+            second_gt.next_frame(batch_data, device)
 
         ego_data = batch_data[
             "ego"
@@ -1386,6 +1395,8 @@ def main():
             reg_var=reg_variance,
             batch_data=batch_data,
         )
+        if second_gt is not None:
+            second_gt.update_calibration(result["regression"]["mean"], reg_variance)
 
         # ------------------------------------------------------
         # Normal OpenCOOD post-processing of the mean output
@@ -1440,6 +1451,8 @@ def main():
             eval_utils.caluclate_tp_fp(
                 pred_box_tensor, pred_score, gt_box_tensor, result_stat, thr
             )
+        if second_gt is not None:
+            second_gt.score(pred_box_tensor, pred_score)
 
         if batch_idx % 50 == 0:
             print(
@@ -1448,6 +1461,8 @@ def main():
 
     eval_utils.eval_final_results(result_stat, args.laplace_dir,
                                   reg_calibration.summary())
+    if second_gt is not None:
+        second_gt.finish()
 
     print(
         "\n[Laplace] Inference complete."

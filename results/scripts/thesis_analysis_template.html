@@ -1,0 +1,793 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thesis analysis: uncertainty for cooperative 3D detection</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --surface-2: #f3f3f3;
+  --ink: #191919; --ink-2: #666666; --grid: #e7e7e7; --axis: #c2c2c2;
+  --border: rgba(11,11,11,0.10); --good-text: #006c10; --accent: #257de0;
+  --det-1: #257de0; --det-2: #f47230; --det-3: #00b894;
+  --seq-1: #84b9f3; --seq-2: #338ced; --seq-3: #1757ac;
+  --band: rgba(0,138,23,0.07); --warn-bg: #fff6e0; --warn-ink: #6b4a00;
+  --shadow: 0 1px 2px rgba(0,0,0,.06), 0 4px 16px rgba(0,0,0,.06);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --surface-2: #222222;
+    --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030; --axis: #474747;
+    --border: rgba(255,255,255,0.10); --good-text: #53c556; --accent: #338ced;
+    --det-1: #338ced; --det-2: #e76624; --det-3: #00a888;
+    --seq-1: #84b9f3; --seq-2: #338ced; --seq-3: #1757ac;
+    --band: rgba(83,197,86,0.10); --warn-bg: #2e2510; --warn-ink: #f0d58a;
+    --shadow: 0 1px 2px rgba(0,0,0,.4);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface: #191919; --surface-2: #222222;
+  --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030; --axis: #474747;
+  --border: rgba(255,255,255,0.10); --good-text: #53c556; --accent: #338ced;
+  --det-1: #338ced; --det-2: #e76624; --det-3: #00a888;
+  --seq-1: #84b9f3; --seq-2: #338ced; --seq-3: #1757ac;
+  --band: rgba(83,197,86,0.10); --warn-bg: #2e2510; --warn-ink: #f0d58a;
+  --shadow: 0 1px 2px rgba(0,0,0,.4);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 64px; }
+body { margin: 0; background: var(--page); color: var(--ink);
+  font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+a { color: var(--accent); }
+header.top { position: sticky; top: 0; z-index: 20; background: var(--surface);
+  border-bottom: 1px solid var(--border); }
+.topin { max-width: 1180px; margin: 0 auto; padding: 8px 20px; display: flex; gap: 14px; align-items: center; }
+.brand { font-weight: 650; white-space: nowrap; }
+nav.toc { display: flex; gap: 2px; overflow-x: auto; flex: 1; scrollbar-width: none; }
+nav.toc a { text-decoration: none; color: var(--ink-2); padding: 6px 9px; border-radius: 6px; white-space: nowrap; font-size: 13.5px; }
+nav.toc a:hover, nav.toc a.on { color: var(--ink); background: var(--surface-2); }
+button, select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 8px; padding: 5px 10px; cursor: pointer; }
+button:hover, select:hover { background: var(--surface-2); }
+button:focus-visible, select:focus-visible, a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+main { max-width: 1180px; margin: 0 auto; padding: 8px 20px 80px; }
+section { padding: 34px 0 6px; }
+h1 { font-size: 30px; line-height: 1.2; margin: 26px 0 8px; letter-spacing: -0.01em; }
+h2 { font-size: 22px; margin: 0 0 6px; letter-spacing: -0.01em; }
+h3 { font-size: 16px; margin: 18px 0 6px; }
+.lead { color: var(--ink-2); font-size: 16.5px; max-width: 820px; margin: 0 0 18px; }
+.sub { color: var(--ink-2); max-width: 860px; margin: 0 0 14px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; box-shadow: var(--shadow); }
+.grid { display: grid; gap: 12px; }
+.g4 { grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+.g3 { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.g2 { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+.tile .k { color: var(--ink-2); font-size: 13px; }
+.tile .v { font-size: 28px; font-weight: 650; margin: 2px 0; }
+.tile .d { color: var(--ink-2); font-size: 13px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 0 12px; }
+.controls label { color: var(--ink-2); font-size: 13px; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; padding: 5px 11px; background: var(--surface); }
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--ink-2); font-size: 13px; margin: 2px 0 6px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.sw.line { height: 3px; border-radius: 2px; width: 16px; }
+.sw.dot { border-radius: 50%; width: 10px; height: 10px; }
+.chart { width: 100%; position: relative; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart text { fill: var(--ink-2); font-size: 12px; font-family: inherit; }
+.chart .val { fill: var(--ink); font-size: 11.5px; }
+.chart .hit { fill: transparent; cursor: pointer; }
+.chart .mark, .chart .val { pointer-events: none; }
+.chart .hit:hover + .mark, .chart .hit:focus + .mark { filter: brightness(1.12); }
+.insight { border-left: 3px solid var(--accent); padding: 8px 12px; background: var(--surface-2); border-radius: 0 8px 8px 0; margin: 10px 0 0; font-size: 14.5px; }
+.note { color: var(--ink-2); font-size: 13px; margin: 6px 0 0; }
+.tt { position: fixed; z-index: 50; pointer-events: none; background: var(--surface); color: var(--ink);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; box-shadow: var(--shadow);
+  font-size: 13px; min-width: 150px; max-width: 300px; opacity: 0; transition: opacity .08s; }
+.tt .tv { font-size: 16px; font-weight: 650; }
+.tt .tn { color: var(--ink-2); }
+.tt .tr { display: flex; justify-content: space-between; gap: 12px; }
+.tt .tr b { font-weight: 600; font-variant-numeric: tabular-nums; }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+th, td { padding: 6px 8px; border-bottom: 1px solid var(--grid); text-align: right; white-space: nowrap; }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+th { color: var(--ink-2); font-weight: 600; position: sticky; top: 0; background: var(--surface); }
+th.sort { cursor: pointer; user-select: none; }
+th.sort:hover { color: var(--ink); }
+td { font-variant-numeric: tabular-nums; }
+td.best { color: var(--good-text); font-weight: 650; }
+.tw { overflow: auto; max-height: 620px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.flow { display: flex; align-items: stretch; gap: 8px; flex-wrap: wrap; margin: 6px 0 4px; }
+.flow .st { flex: 1 1 170px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+.flow .st b { display: block; }
+.flow .st span { color: var(--ink-2); font-size: 13px; }
+.flow .ar { align-self: center; color: var(--ink-2); font-size: 18px; }
+details.m { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
+details.m summary { cursor: pointer; font-weight: 600; list-style: none; display: flex; justify-content: space-between; gap: 8px; }
+details.m summary::-webkit-details-marker { display: none; }
+details.m summary::after { content: "+"; color: var(--ink-2); font-weight: 400; }
+details.m[open] summary::after { content: "−"; }
+details.m p { margin: 8px 0 0; color: var(--ink); }
+.chip { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 99px; background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--border); white-space: nowrap; }
+.chip.y { color: var(--good-text); }
+ol.find { padding-left: 0; list-style: none; counter-reset: f; display: grid; gap: 10px; }
+ol.find li { counter-increment: f; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px 12px 50px; position: relative; }
+ol.find li::before { content: counter(f); position: absolute; left: 14px; top: 11px; width: 24px; height: 24px; border-radius: 50%;
+  background: var(--surface-2); display: grid; place-items: center; font-weight: 650; font-size: 13px; }
+.warn { background: var(--warn-bg); color: var(--warn-ink); border-radius: 8px; padding: 8px 12px; font-size: 14px; }
+.gl dt { font-weight: 650; margin-top: 10px; }
+.gl dd { margin: 2px 0 0; color: var(--ink); }
+.muted { color: var(--ink-2); }
+footer { color: var(--ink-2); font-size: 13px; border-top: 1px solid var(--border); padding: 18px 0; margin-top: 30px; }
+@media (max-width: 640px) { .g2 { grid-template-columns: 1fr; } h1 { font-size: 24px; } }
+</style>
+</head>
+<body>
+<header class="top"><div class="topin">
+  <div class="brand">Thesis analysis</div>
+  <nav class="toc" id="toc">
+    <a href="#overview">Overview</a><a href="#setup">Setup</a><a href="#explorer">Results explorer</a>
+    <a href="#tradeoff">Trade-off</a><a href="#laplace">Laplace</a><a href="#mc">MC-dropout</a>
+    <a href="#datasets">Two datasets</a><a href="#simreal">Sim-to-real</a><a href="#ongoing">Ongoing</a>
+    <a href="#findings">Findings</a><a href="#numbers">All numbers</a><a href="#glossary">Glossary</a>
+  </nav>
+  <button id="theme" title="Switch light / dark">Dark mode</button>
+</div></header>
+
+<main>
+<section id="overview" style="padding-top:8px">
+  <h1>How sure is a cooperative 3D detector about its boxes?</h1>
+  <p class="lead">Cars can share LiDAR data and detect vehicles together. A detector gives a box and a score, but it does not say
+  <b>how sure it is about where the box is and how big it is</b>. This thesis adds that "error bar" to every box with four
+  methods, on three detectors. All models learn only from <b>simulation</b> and are tested on <b>real</b> data.</p>
+  <div class="grid g4" id="tiles"></div>
+  <h3>The pipeline in one line</h3>
+  <div class="flow">
+    <div class="st"><b>1 · Train on simulation</b><span>OPV2V (CARLA), 6,765 frames, 60 epochs</span></div><div class="ar">→</div>
+    <div class="st"><b>2 · Pick a checkpoint</b><span>lowest OPV2V validation loss, epochs 31–60</span></div><div class="ar">→</div>
+    <div class="st"><b>3 · Add uncertainty</b><span>Laplace (after training) or VN / MC-dropout (trained in)</span></div><div class="ar">→</div>
+    <div class="st"><b>4 · Test on real data</b><span>V2V4Real (1,993 frames) and UrbanIng-V2X (6,800 frames)</span></div>
+  </div>
+  <p class="note">Nothing is trained or tuned on real data. Every number on this page comes from an <code>eval.yaml</code> file. Page generated <span id="gen"></span>.</p>
+</section>
+
+<section id="setup">
+  <h2>Setup in simple words</h2>
+  <p class="sub">Click a card to open it.</p>
+  <h3>Three detectors (same PointPillars backbone; they differ in how they merge the cars' data)</h3>
+  <div class="grid g3">
+    <details class="m"><summary>F-Cooper <span class="chip">max-pooling</span></summary>
+      <p>Takes, at every point of the bird's-eye-view map, the strongest feature from all cars. Simple and fast.</p>
+      <p class="muted">Thesis recipe: batch 4, 60 epochs, Adam lr 0.002, cosine schedule. Best checkpoint: epoch 59.</p></details>
+    <details class="m"><summary>AttFuse <span class="chip">attention</span></summary>
+      <p>Learns how much to trust each car at each location (self-attention), then mixes the features.</p>
+      <p class="muted">Thesis recipe: batch 4, 60 epochs, Adam lr 0.001, steps at 30 / 50. Best checkpoint: epoch 51.</p></details>
+    <details class="m"><summary>CoBEVT <span class="chip">transformer</span></summary>
+      <p>A transformer that looks at local windows and a coarse grid of the map to combine the cars' features.</p>
+      <p class="muted">Thesis recipe: batch 4, 60 epochs, Adam lr 0.001, cosine schedule, no compression. Best checkpoint: epoch 56.</p></details>
+  </div>
+  <h3>Four uncertainty methods (six variants)</h3>
+  <div class="grid g3">
+    <details class="m"><summary>Laplace, last layer <span class="chip y">no retraining</span></summary>
+      <p>Takes the trained baseline and fits a bell curve (Gaussian) over the weights of the last layer only. Weights do not change.</p>
+      <p class="muted">Needs a fitting step on the training data: one pass to measure the curvature (GGN). Measures what the model does not know (epistemic) + measured noise.</p></details>
+    <details class="m"><summary>Laplace, full network <span class="chip y">no retraining</span></summary>
+      <p>The same, but over <b>all</b> weights. Uncertainty from deep inside the network can reach the box.</p>
+      <p class="muted">Fitting step: one pass with backward passes (sampled Fisher). Test time is slower: about 4–7 s per frame.</p></details>
+    <details class="m"><summary>Variance network, Energy Score <span class="chip">full training</span></summary>
+      <p>Adds a small extra output that predicts the error bar directly. Trained with the Energy Score loss.</p>
+      <p class="muted">Measures noise in the data (aleatoric). 60 epochs of training. Log-variance kept in [−7, 7].</p></details>
+    <details class="m"><summary>Variance network, β-NLL <span class="chip">full training</span></summary>
+      <p>The same extra output, trained with β-NLL (β = 0.5), a loss that avoids ignoring hard examples.</p>
+      <p class="muted">Measures noise in the data (aleatoric). 60 epochs of training.</p></details>
+    <details class="m"><summary>MC-dropout p = 0.2 and p = 0.7 <span class="chip">full training</span></summary>
+      <p>Randomly switches off parts of the network, also at test time. Runs each frame 20 times; the spread of the 20 boxes is the uncertainty.</p>
+      <p class="muted">Two dropout rates. The spread + measured noise is the error bar. Test time is 20× a normal pass.</p></details>
+    <details class="m"><summary>Rule for a fair comparison</summary>
+      <p>Every uncertainty run uses <b>exactly the training settings of its own baseline</b>. Only the model output and the loss change.</p>
+      <p class="muted">Same checkpoint rule (lowest OPV2V validation loss, epochs 31–60) and the same score threshold 0.2 everywhere.</p></details>
+  </div>
+  <h3>How results are measured</h3>
+  <div class="grid g4">
+    <div class="card tile"><div class="k">AP@0.3 / 0.5 / 0.7 · higher is better</div><div class="d">Are the boxes right? A box counts as correct when it overlaps the true box by at least 30 / 50 / 70 %.</div></div>
+    <div class="card tile"><div class="k">TP / FP · more TP, fewer FP</div><div class="d">How many boxes hit a real vehicle (true positive), and how many hit nothing (false positive)?</div></div>
+    <div class="card tile"><div class="k">Regression ECE · lower is better</div><div class="d">Are the error bars the right size? 0 means "a 90 % error bar contains the truth 90 % of the time".</div></div>
+    <div class="card tile"><div class="k">NLL · lower is better</div><div class="d">One score for "box right AND error bar right". Punishes boxes that are wrong but claim to be sure.</div></div>
+  </div>
+</section>
+
+<section id="explorer">
+  <h2>Results explorer</h2>
+  <p class="sub">Pick a test set and a metric. Each group is one method; the three bars are the three detectors. Hover or tab onto a bar for its numbers.</p>
+  <div class="controls">
+    <label>Test set</label><div class="seg" id="ex-ds"></div>
+    <label>Metric</label><select id="ex-m"></select>
+    <label>View</label><div class="seg" id="ex-view"></div>
+  </div>
+  <div class="card">
+    <div class="legend" id="ex-leg"></div>
+    <div class="chart" id="ex-chart"></div>
+    <div class="tw" id="ex-table" hidden></div>
+    <div class="insight" id="ex-ins"></div>
+  </div>
+</section>
+
+<section id="tradeoff">
+  <h2>Trade-off: better error bars vs. lost accuracy</h2>
+  <p class="sub">Each dot is one uncertainty run. Left–right: how much AP@0.5 it lost or gained against its own baseline.
+  Up–down: how good its error bars are (lower is better). The best runs sit in the <b>green band, low down</b>: no accuracy lost, good error bars.</p>
+  <div class="controls">
+    <label>Test set</label><div class="seg" id="to-ds"></div>
+    <label>Error-bar metric</label><div class="seg" id="to-y"></div>
+    <label>Highlight method</label><select id="to-hl"></select>
+  </div>
+  <div class="card"><div class="legend" id="to-leg"></div><div class="chart" id="to-chart"></div><div class="insight" id="to-ins"></div></div>
+</section>
+
+<section id="laplace">
+  <h2>Laplace: last layer vs. full network</h2>
+  <p class="sub">Same trained model, two Laplace scopes. The hollow dot is the last layer, the filled dot is the full network.</p>
+  <div class="controls"><label>Test set</label><div class="seg" id="lp-ds"></div><label>Metric</label><div class="seg" id="lp-m"></div></div>
+  <div class="card"><div class="legend" id="lp-leg"></div><div class="chart" id="lp-chart"></div><div class="insight" id="lp-ins"></div></div>
+</section>
+
+<section id="mc">
+  <h2>MC-dropout: dropout rate 0.2 vs. 0.7</h2>
+  <p class="sub">Two separately trained models per detector. Hollow dot = p 0.2, filled dot = p 0.7.</p>
+  <div class="controls"><label>Test set</label><div class="seg" id="mc-ds"></div><label>Metric</label><div class="seg" id="mc-m"></div></div>
+  <div class="card"><div class="legend" id="mc-leg"></div><div class="chart" id="mc-chart"></div><div class="insight" id="mc-ins"></div></div>
+</section>
+
+<section id="datasets">
+  <h2>Does it repeat on a second real dataset?</h2>
+  <p class="sub">All 21 runs: AP on V2V4Real (left–right) against AP on UrbanIng-V2X, label set B (up–down). On the dashed line both are equal.
+  Dots below the line are worse on UrbanIng.</p>
+  <div class="controls"><label>Metric</label><div class="seg" id="ds-m"></div></div>
+  <div class="card"><div class="legend" id="ds-leg"></div><div class="chart" id="ds-chart"></div><div class="insight" id="ds-ins"></div></div>
+</section>
+
+<section id="simreal">
+  <h2>Sim-to-real: why real data is hard</h2>
+  <h3>The same models on simulation vs. real data</h3>
+  <p class="sub">Default OpenCOOD models. "Trained on real" uses the V2V4Real authors' own checkpoints (trained on real V2V4Real data), as an upper reference.</p>
+  <div class="controls"><label>Metric</label><div class="seg" id="sr-m"></div></div>
+  <div class="card"><div class="legend" id="sr-leg"></div><div class="chart" id="sr-chart"></div><div class="insight" id="sr-ins"></div></div>
+  <h3>The LiDAR intensity problem</h3>
+  <p class="sub">Each LiDAR point also has an "intensity" (how strongly it reflected). In OPV2V it is about 0.97, in V2V4Real about 0.06.
+  Setting the real intensity to 0.95 at test time shows how much each model depends on it.</p>
+  <div class="controls"><label>Metric</label><div class="seg" id="in-m"></div></div>
+  <div class="card"><div class="legend" id="in-leg"></div><div class="chart" id="in-chart"></div><div class="insight" id="in-ins"></div></div>
+</section>
+
+<section id="ongoing">
+  <h2>Ongoing work</h2>
+  <div class="grid g2">
+    <div class="card"><h3 style="margin-top:0">V2X-ViT (fourth detector)</h3><div id="v2x"></div></div>
+    <div class="card"><h3 style="margin-top:0">Async training (communication delay)</h3><div id="async"></div></div>
+  </div>
+</section>
+
+<section id="findings">
+  <h2>Main findings</h2>
+  <ol class="find" id="find"></ol>
+</section>
+
+<section id="numbers">
+  <h2>All numbers</h2>
+  <p class="sub">Click a column title to sort. <span style="color:var(--good-text);font-weight:650">Green</span> = best value within each detector (highest AP and TP; lowest FP, ECE, NLL).</p>
+  <div class="controls"><label>Test set</label><div class="seg" id="tb-ds"></div><label>Detector</label><select id="tb-det"></select></div>
+  <div class="tw" id="tb"></div>
+</section>
+
+<section id="glossary">
+  <h2>Glossary</h2>
+  <dl class="gl card">
+    <dt>Cooperative detection / intermediate fusion</dt><dd>Several cars send each other compressed LiDAR features (not raw points, not final boxes) and merge them before detecting.</dd>
+    <dt>OPV2V, V2V4Real, UrbanIng-V2X</dt><dd>OPV2V is simulated (CARLA). V2V4Real (two cars) and UrbanIng-V2X (two cars at intersections) are real recordings.</dd>
+    <dt>Sim-to-real</dt><dd>Training on simulation, testing on real data. The gap comes from different sensors, intensity, traffic and labels.</dd>
+    <dt>Epistemic uncertainty</dt><dd>What the model does not know because it has not seen enough similar data. More data reduces it. Laplace and MC-dropout measure it.</dd>
+    <dt>Aleatoric uncertainty</dt><dd>Noise in the data itself (far, hidden or few-point objects). More data does not remove it. The variance networks measure it.</dd>
+    <dt>Checkpoint</dt><dd>A saved copy of the model after one epoch of training. The thesis keeps the one with the lowest OPV2V validation loss between epochs 31 and 60.</dd>
+    <dt>Laplace approximation</dt><dd>Approximates "all weights the model could reasonably have" by a bell curve around the trained weights, using the curvature of the loss.</dd>
+    <dt>Energy Score / β-NLL</dt><dd>Two loss functions that teach a network to predict its own error bar.</dd>
+    <dt>Label set A / B (UrbanIng-V2X)</dt><dd>B leaves bicycles, motorbikes and e-scooters out (main result). A counts them as vehicles. No model detects them, since OPV2V has none.</dd>
+    <dt>Async (time delay)</dt><dd>The other car's data arrives late: its scan is from 100 ms before the ego car's scan.</dd>
+  </dl>
+</section>
+
+<footer>Source: <code>results/scripts/make_thesis_analysis_html.py</code> reads <code>opencood/logs/eval_metrics5/</code> (V2V4Real),
+<code>eval_final_urbaning_v2x/</code> (UrbanIng-V2X), <code>eval_diag_*</code>, <code>eval_opv2v_test/</code>, <code>eval_paper_ckpts/</code> and
+<code>eval_async_v2v4real/</code>. Re-run it to refresh this page. Details: <code>results/thesis_work_overview.md</code>.</footer>
+</main>
+
+<div class="tt" id="tt" role="status" aria-live="polite"></div>
+
+<script>
+const DATA = /*__DATA__*/null;
+const DS = { v2v4real: "V2V4Real", urbaning: "UrbanIng-V2X (B)" };
+const MET = {
+  ap_30: { name: "AP@0.3", hi: true, f: v => v.toFixed(3) },
+  ap_50: { name: "AP@0.5", hi: true, f: v => v.toFixed(3) },
+  ap_70: { name: "AP@0.7", hi: true, f: v => v.toFixed(3) },
+  regression_ece: { name: "Reg. ECE", hi: false, f: v => v.toFixed(3) },
+  nll: { name: "NLL", hi: false, f: v => v.toFixed(2) },
+  tp_50: { name: "TP@0.5", hi: true, f: v => Math.round(v).toLocaleString("en-US") },
+  fp_50: { name: "FP@0.5", hi: false, f: v => Math.round(v).toLocaleString("en-US") },
+};
+const DETS = DATA.detectors, METHODS = DATA.methods;
+const UNC = METHODS.filter(m => m.key !== "base");
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const detColor = i => css("--det-" + (i + 1));
+const NS = "http://www.w3.org/2000/svg";
+const $ = id => document.getElementById(id);
+const fmtD = v => (v > 0.05 ? "+" : v < -0.05 ? "−" : "±") + Math.abs(v).toFixed(1);
+const run = (ds, d, m) => DATA.runs[ds][d][m];
+const dAP = (ds, d, m) => 100 * (run(ds, d, m).ap_50 - run(ds, d, "base").ap_50);
+
+function el(tag, attrs, parent, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function h(tag, props, parent, text) {
+  const e = document.createElement(tag);
+  if (props) for (const k in props) e.setAttribute(k, props[k]);
+  if (text !== undefined) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function niceTicks(lo, hi, n) {
+  if (hi === lo) { hi = lo + 1; }
+  const span = hi - lo, step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const err = step0 / mag, step = (err >= 7.5 ? 10 : err >= 3.5 ? 5 : err >= 1.5 ? 2 : 1) * mag;
+  const a = Math.floor(lo / step) * step, b = Math.ceil(hi / step) * step, t = [];
+  for (let v = a; v <= b + step / 2; v += step) t.push(+v.toFixed(10));
+  return t;
+}
+const tickFmt = (t) => { const s = t[1] - t[0]; const dp = s >= 1 ? 0 : Math.min(4, Math.ceil(-Math.log10(s))); return v => (Math.abs(v) >= 1000 ? Math.round(v).toLocaleString("en-US") : v.toFixed(dp)).replace("-", "−"); };
+
+/* ---------- tooltip ---------- */
+const TT = $("tt");
+function showTip(evt, value, lines) {
+  TT.replaceChildren();
+  h("div", { class: "tv" }, TT, value);
+  for (const [k, v] of lines) {
+    const r = h("div", { class: "tr" }, TT);
+    h("span", { class: "tn" }, r, k);
+    h("b", null, r, v);
+  }
+  let x, y;
+  if (evt.clientX !== undefined && evt.type !== "focus") { x = evt.clientX; y = evt.clientY; }
+  else { const b = evt.target.getBoundingClientRect(); x = b.left + b.width / 2; y = b.top; }
+  TT.style.opacity = 1;
+  const w = TT.offsetWidth, hh = TT.offsetHeight;
+  let left = x + 14, top = y - hh - 10;
+  if (left + w > window.innerWidth - 8) left = x - w - 14;
+  if (top < 8) top = y + 16;
+  TT.style.left = left + "px"; TT.style.top = top + "px";
+}
+function hideTip() { TT.style.opacity = 0; }
+function bindTip(node, value, lines) {
+  node.setAttribute("tabindex", "0");
+  node.setAttribute("aria-label", value + ". " + lines.map(l => l.join(": ")).join(", "));
+  const f = e => showTip(e, value, lines);
+  node.addEventListener("pointermove", f);
+  node.addEventListener("focus", f);
+  node.addEventListener("pointerleave", hideTip);
+  node.addEventListener("blur", hideTip);
+}
+
+/* ---------- controls ---------- */
+function seg(id, options, value, onChange) {
+  const box = $(id); box.replaceChildren();
+  const state = { value };
+  for (const [v, label] of options) {
+    const b = h("button", { type: "button", "aria-pressed": String(v === value) }, box, label);
+    b.addEventListener("click", () => {
+      state.value = v;
+      for (const c of box.children) c.setAttribute("aria-pressed", "false");
+      b.setAttribute("aria-pressed", "true");
+      onChange(v);
+    });
+  }
+  return state;
+}
+function legend(id, items) {
+  const box = $(id); box.replaceChildren();
+  for (const it of items) {
+    const s = h("span", null, box);
+    const sw = h("i", { class: "sw " + (it.kind || "") }, s);
+    sw.style.background = it.color;
+    if (it.hollow) { sw.style.background = "transparent"; sw.style.border = "2px solid " + it.color; }
+    s.appendChild(document.createTextNode(it.name));
+  }
+}
+const detLegend = id => legend(id, DETS.map((d, i) => ({ name: d.name, color: detColor(i) })));
+
+/* ---------- chart: grouped bars ---------- */
+function barPath(x, y, w, hgt, r) {
+  r = Math.min(r, w / 2, hgt);
+  if (hgt <= 0) return "";
+  return `M${x},${y + hgt}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + hgt}Z`;
+}
+function groupedBar(box, cfg) {
+  box.replaceChildren();
+  const W = Math.max(320, box.clientWidth), H = cfg.height || 330;
+  const m = { l: 56, r: 10, t: 14, b: cfg.xLabelLines ? 52 : 40 };
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": cfg.aria || "bar chart" }, box);
+  const vals = cfg.groups.flatMap(g => g.items.map(i => i.value)).filter(v => v !== null && v !== undefined);
+  const ticks = niceTicks(0, Math.max(...vals) * 1.08, 5), tf = tickFmt(ticks), yMax = ticks[ticks.length - 1];
+  const pw = W - m.l - m.r, ph = H - m.t - m.b, Y = v => m.t + ph - (v / yMax) * ph;
+  for (const t of ticks) {
+    el("line", { x1: m.l, x2: W - m.r, y1: Y(t), y2: Y(t), stroke: t === 0 ? css("--axis") : css("--grid"), "stroke-width": 1 }, svg);
+    el("text", { x: m.l - 8, y: Y(t) + 4, "text-anchor": "end" }, svg, tf(t));
+  }
+  el("text", { x: 12, y: m.t + ph / 2, transform: `rotate(-90 12 ${m.t + ph / 2})`, "text-anchor": "middle" }, svg, cfg.yLabel);
+  const gw = pw / cfg.groups.length, n = cfg.groups[0].items.length;
+  const bw = Math.min(30, (gw * 0.78 - (n - 1) * 2) / n);
+  cfg.groups.forEach((g, gi) => {
+    const gx = m.l + gi * gw + (gw - (n * bw + (n - 1) * 2)) / 2;
+    const lab = el("text", { x: m.l + gi * gw + gw / 2, y: H - m.b + 18, "text-anchor": "middle" }, svg);
+    const words = g.label.split("\n");
+    words.forEach((w, wi) => el("tspan", { x: m.l + gi * gw + gw / 2, dy: wi ? 14 : 0 }, lab, w));
+    g.items.forEach((it, ii) => {
+      const x = gx + ii * (bw + 2);
+      if (it.value === null || it.value === undefined) {
+        if (ii === Math.floor(n / 2)) el("text", { x: m.l + gi * gw + gw / 2, y: Y(0) - 8, "text-anchor": "middle" }, svg, it.missing || "n/a");
+        return;
+      }
+      const hit = el("rect", { x: x - 1, y: m.t, width: bw + 2, height: ph, class: "hit" }, svg);
+      const p = el("path", { d: barPath(x, Y(it.value), bw, Y(0) - Y(it.value), 4), fill: it.color, class: "mark" }, svg);
+      if (it.best) el("text", { x: x + bw / 2, y: Y(it.value) - 5, "text-anchor": "middle", class: "val" }, svg, "★");
+      bindTip(hit, it.display, it.tip);
+      hit.after(p);
+    });
+  });
+}
+
+/* ---------- chart: scatter ---------- */
+function scatter(box, cfg) {
+  box.replaceChildren();
+  const W = Math.max(320, box.clientWidth), H = cfg.height || 380;
+  const m = { l: 60, r: 16, t: 14, b: 46 };
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": cfg.aria || "scatter chart" }, box);
+  const xs = cfg.points.map(p => p.x), ys = cfg.points.map(p => p.y);
+  let x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  if (cfg.xInclude) { x0 = Math.min(x0, ...cfg.xInclude); x1 = Math.max(x1, ...cfg.xInclude); }
+  if (cfg.square) { x0 = y0 = Math.min(x0, y0); x1 = y1 = Math.max(x1, y1); }
+  const px = (x1 - x0) * 0.06 || 1, py = (y1 - y0) * 0.08 || 1;
+  const xt = niceTicks(x0 - px, x1 + px, 6), yt = niceTicks(cfg.yZero ? 0 : y0 - py, y1 + py, 5);
+  const xa = xt[0], xb = xt[xt.length - 1], ya = yt[0], yb = yt[yt.length - 1];
+  const pw = W - m.l - m.r, ph = H - m.t - m.b;
+  const X = v => m.l + (v - xa) / (xb - xa) * pw, Y = v => m.t + ph - (v - ya) / (yb - ya) * ph;
+  if (cfg.band) {
+    const bx0 = X(Math.max(cfg.band[0], xa)), bx1 = X(Math.min(cfg.band[1], xb));
+    el("rect", { x: bx0, y: m.t, width: Math.max(0, bx1 - bx0), height: ph, fill: css("--band") }, svg);
+    el("text", { x: bx1 - 6, y: m.t + 14, "text-anchor": "end" }, svg, cfg.bandLabel);
+  }
+  const xf = tickFmt(xt), yf = tickFmt(yt);
+  for (const t of yt) { el("line", { x1: m.l, x2: W - m.r, y1: Y(t), y2: Y(t), stroke: css("--grid") }, svg); el("text", { x: m.l - 8, y: Y(t) + 4, "text-anchor": "end" }, svg, yf(t)); }
+  for (const t of xt) { el("line", { x1: X(t), x2: X(t), y1: m.t, y2: m.t + ph, stroke: t === 0 && cfg.zeroX ? css("--axis") : css("--grid") }, svg); el("text", { x: X(t), y: m.t + ph + 18, "text-anchor": "middle" }, svg, xf(t)); }
+  el("text", { x: m.l + pw / 2, y: H - 6, "text-anchor": "middle" }, svg, cfg.xLabel);
+  el("text", { x: 14, y: m.t + ph / 2, transform: `rotate(-90 14 ${m.t + ph / 2})`, "text-anchor": "middle" }, svg, cfg.yLabel);
+  if (cfg.diag) el("line", { x1: X(Math.max(xa, ya)), y1: Y(Math.max(xa, ya)), x2: X(Math.min(xb, yb)), y2: Y(Math.min(xb, yb)), stroke: css("--axis"), "stroke-dasharray": "5 4", "stroke-width": 1.5 }, svg);
+  const pts = cfg.points.slice().sort((a, b) => (a.dim ? 0 : 1) - (b.dim ? 0 : 1));
+  for (const p of pts) {
+    const g = el("g", { opacity: p.dim ? 0.18 : 1 }, svg);
+    const hit = el("circle", { cx: X(p.x), cy: Y(p.y), r: 12, class: "hit" }, g);
+    const c = el("circle", { cx: X(p.x), cy: Y(p.y), r: 5.5, fill: p.color, stroke: css("--surface"), "stroke-width": 2, class: "mark" }, g);
+    hit.after(c);
+    bindTip(hit, p.value, p.tip);
+    if (p.label) el("text", { x: X(p.x) + 9, y: Y(p.y) + 4, class: "val" }, g, p.label);
+  }
+}
+
+/* ---------- chart: dumbbell ---------- */
+function dumbbell(box, cfg) {
+  box.replaceChildren();
+  const rowH = 44, W = Math.max(320, box.clientWidth), m = { l: 92, r: 70, t: 8, b: 40 };
+  const H = m.t + m.b + cfg.rows.length * rowH;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": cfg.aria || "dumbbell chart" }, box);
+  const vals = cfg.rows.flatMap(r => [r.a, r.b]);
+  const lo = Math.min(...vals), hi = Math.max(...vals), pad = (hi - lo) * 0.08 || 0.01;
+  const t = niceTicks(cfg.zero ? 0 : lo - pad, hi + pad, 5), tf = tickFmt(t), xa = t[0], xb = t[t.length - 1];
+  const pw = W - m.l - m.r, X = v => m.l + (v - xa) / (xb - xa) * pw;
+  for (const v of t) { el("line", { x1: X(v), x2: X(v), y1: m.t, y2: H - m.b, stroke: css("--grid") }, svg); el("text", { x: X(v), y: H - m.b + 18, "text-anchor": "middle" }, svg, tf(v)); }
+  el("text", { x: m.l + pw / 2, y: H - 6, "text-anchor": "middle" }, svg, cfg.xLabel);
+  cfg.rows.forEach((r, i) => {
+    const y = m.t + i * rowH + rowH / 2;
+    el("text", { x: m.l - 12, y: y + 4, "text-anchor": "end", style: "fill:" + css("--ink") }, svg, r.label);
+    el("line", { x1: X(r.a), x2: X(r.b), y1: y, y2: y, stroke: r.color, "stroke-width": 2, opacity: 0.7 }, svg);
+    const ha = el("circle", { cx: X(r.a), cy: y, r: 12, class: "hit" }, svg);
+    const ca = el("circle", { cx: X(r.a), cy: y, r: 6, fill: css("--surface"), stroke: r.color, "stroke-width": 2.5, class: "mark" }, svg);
+    ha.after(ca);
+    const hb = el("circle", { cx: X(r.b), cy: y, r: 12, class: "hit" }, svg);
+    const cb = el("circle", { cx: X(r.b), cy: y, r: 6.5, fill: r.color, stroke: css("--surface"), "stroke-width": 2, class: "mark" }, svg);
+    hb.after(cb);
+    bindTip(ha, cfg.fmt(r.a), [["Detector", r.label], ["Variant", cfg.aName]]);
+    bindTip(hb, cfg.fmt(r.b), [["Detector", r.label], ["Variant", cfg.bName], ["Change", r.change]]);
+    const right = Math.max(X(r.a), X(r.b));
+    el("text", { x: right + 12, y: y + 4, class: "val" }, svg, r.change);
+  });
+}
+
+/* ---------- renderers (re-run on resize / theme change) ---------- */
+const RENDER = [];
+const later = f => { RENDER.push(f); f(); };
+
+/* overview tiles */
+function tiles() {
+  const box = $("tiles"); box.replaceChildren();
+  const v = DATA.runs.v2v4real;
+  const best = v.attfuse.bnll;
+  const lapRange = DETS.map(d => dAP("v2v4real", d.key, "lap_full"));
+  const items = [
+    ["Runs analysed", "21 × 2", "3 detectors × 7 variants, each tested on 2 real datasets"],
+    ["Best run (V2V4Real)", best.ap_50.toFixed(3), `AttFuse VN-β-NLL: AP@0.5, with the best error bars (ECE ${best.regression_ece.toFixed(3)}, NLL ${best.nll.toFixed(2)})`],
+    ["Safe default", `${fmtD(Math.min(...lapRange))} … ${fmtD(Math.max(...lapRange))}`, "AP@0.5 points: Laplace (full network) keeps accuracy on all 3 detectors, no retraining"],
+    ["Sim-to-real drop", `${DATA.simreal[0].opv2v.ap_50.toFixed(2)} → ${DATA.simreal[0].v2v4real.ap_50.toFixed(2)}`, "F-Cooper AP@0.5: simulation test → real V2V4Real test"],
+  ];
+  for (const [k, val, d] of items) {
+    const c = h("div", { class: "card tile" }, box);
+    h("div", { class: "k" }, c, k); h("div", { class: "v" }, c, val); h("div", { class: "d" }, c, d);
+  }
+  $("gen").textContent = DATA.generated;
+}
+
+/* explorer */
+const EX = { ds: "v2v4real", m: "ap_50", view: "chart" };
+function exRender() {
+  const meta = MET[EX.m], dsN = DS[EX.ds];
+  detLegend("ex-leg");
+  const groups = METHODS.map(mt => {
+    const items = DETS.map((d, i) => {
+      const r = run(EX.ds, d.key, mt.key), v = r[EX.m];
+      const tip = [["Detector", d.name], ["Method", mt.name], ["Checkpoint", "epoch " + r.epoch]];
+      if (mt.key !== "base" && EX.m.startsWith("ap")) tip.push(["vs. baseline AP@0.5", fmtD(dAP(EX.ds, d.key, mt.key)) + " pts"]);
+      return { value: v === undefined ? null : v, color: detColor(i), display: v === undefined ? "–" : `${meta.name} ${meta.f(v)}`, tip, missing: "no uncertainty" };
+    });
+    return { label: mt.short, items };
+  });
+  // star = best within each detector
+  DETS.forEach((d, i) => {
+    const cand = groups.map(g => g.items[i]).filter(x => x.value !== null);
+    const bv = meta.hi ? Math.max(...cand.map(x => x.value)) : Math.min(...cand.map(x => x.value));
+    cand.forEach(x => { if (meta.f(x.value) === meta.f(bv)) x.best = true; });
+  });
+  groupedBar($("ex-chart"), { groups, yLabel: `${meta.name} (${meta.hi ? "higher" : "lower"} is better)`, aria: `${meta.name} on ${dsN}` });
+  // table view
+  const tw = $("ex-table"); tw.replaceChildren();
+  const t = h("table", null, tw), hr = h("tr", null, h("thead", null, t));
+  h("th", null, hr, "Method"); h("th", null, hr, "");
+  DETS.forEach(d => h("th", null, hr, d.name));
+  const tb = h("tbody", null, t);
+  groups.forEach((g, gi) => { const tr = h("tr", null, tb); h("td", null, tr, METHODS[gi].name); h("td", null, tr, "");
+    g.items.forEach(it => { const td = h("td", it.best ? { class: "best" } : null, tr, it.value === null ? "–" : meta.f(it.value)); }); });
+  $("ex-chart").hidden = EX.view !== "chart"; tw.hidden = EX.view !== "table";
+  // insight
+  const parts = DETS.map((d, i) => {
+    const b = groups.map((g, gi) => ({ g, gi })).filter(o => o.g.items[i].best).map(o => METHODS[o.gi].name);
+    return `${d.name}: ${b.join(" / ")}`;
+  });
+  $("ex-ins").textContent = `★ Best ${meta.name} on ${dsN} — ${parts.join(" · ")}.` +
+    (EX.m === "regression_ece" || EX.m === "nll" ? " Baselines have no error bars, so they have no ECE or NLL." : "");
+}
+
+/* trade-off */
+const TO = { ds: "v2v4real", y: "regression_ece", hl: "all" };
+function toRender() {
+  detLegend("to-leg");
+  const ym = MET[TO.y];
+  const points = [];
+  DETS.forEach((d, i) => UNC.forEach(mt => {
+    const r = run(TO.ds, d.key, mt.key), dx = dAP(TO.ds, d.key, mt.key);
+    const on = TO.hl === "all" || TO.hl === mt.key;
+    points.push({ x: dx, y: r[TO.y], color: detColor(i), dim: !on, label: TO.hl !== "all" && on ? d.name : "",
+      value: `${d.name} · ${mt.name}`,
+      tip: [[ym.name, ym.f(r[TO.y])], ["AP@0.5", r.ap_50.toFixed(3)], ["vs. baseline", fmtD(dx) + " pts"]] });
+  }));
+  scatter($("to-chart"), { points, xLabel: "Change in AP@0.5 against the detector's own baseline (AP points)", yLabel: `${ym.name} (lower is better)`,
+    band: [-1, 100], bandLabel: "keeps accuracy (≥ −1 pt)", zeroX: true, xInclude: [0], aria: "accuracy change vs error-bar quality" });
+  const keep = points.filter(p => p.x >= -1);
+  const best = keep.reduce((a, b) => (b.y < a.y ? b : a));
+  $("to-ins").textContent = `On ${DS[TO.ds]}, ${keep.length} of 18 runs keep accuracy (within 1 AP point or better). Among them, the best ${ym.name} is ${best.value} (${ym.f(best.y)}).`;
+}
+
+/* dumbbells */
+function dbRender(prefix, st, aKey, bKey, aName, bName, insight) {
+  legend(prefix + "-leg", [{ name: aName, color: css("--ink-2"), kind: "dot", hollow: true }, { name: bName, color: css("--ink-2"), kind: "dot" }]);
+  const meta = MET[st.m];
+  const rows = DETS.map((d, i) => {
+    const a = run(st.ds, d.key, aKey)[st.m], b = run(st.ds, d.key, bKey)[st.m];
+    const better = meta.hi ? b > a : b < a;
+    const ch = st.m === "nll" ? `${(a / b).toFixed(1)}× ${b < a ? "lower" : "higher"}` : `${b - a >= 0 ? "+" : "−"}${meta.f(Math.abs(b - a))}`;
+    return { label: d.name, color: detColor(i), a, b, change: ch + (better ? " ✓" : "") };
+  });
+  dumbbell($(prefix + "-chart"), { rows, xLabel: `${meta.name} (${meta.hi ? "higher" : "lower"} is better) · ${DS[st.ds]}`, fmt: meta.f, aName, bName, zero: st.m === "nll" });
+  $(prefix + "-ins").textContent = insight(rows, meta);
+}
+const LP = { ds: "v2v4real", m: "nll" }, MC = { ds: "v2v4real", m: "nll" };
+const lpRender = () => dbRender("lp", LP, "lap_ll", "lap_full", "Laplace, last layer", "Laplace, full network", (rows, meta) => {
+  const wins = rows.filter(r => meta.hi ? r.b > r.a : r.b < r.a).length;
+  return `Full network is better on ${wins} of 3 detectors for ${meta.name}. ` + (LP.m === "nll"
+    ? "Last-layer Laplace barely moves the error bars, so they stay too narrow and the NLL stays high."
+    : LP.m === "ap_50" ? "Both keep the baseline's boxes almost unchanged, so AP stays within about 1 point." : "Full network gives better-sized error bars.");
+});
+const mcRender = () => dbRender("mc", MC, "mc02", "mc07", "p = 0.2", "p = 0.7", (rows, meta) => {
+  const wins = rows.filter(r => meta.hi ? r.b > r.a : r.b < r.a).length;
+  return `The higher dropout rate (0.7) is better on ${wins} of 3 detectors for ${meta.name}. With p = 0.2 the 20 passes are too similar, so the error bars are too narrow.`;
+});
+
+/* two datasets */
+const rank = ds => DETS.map(d => [d.name, run(ds, d.key, "base")[DSV.m]]).sort((a, b) => b[1] - a[1]).map(([n, v]) => `${n} ${MET[DSV.m].f(v)}`).join(" > ");
+const DSV = { m: "ap_50" };
+function dsRender() {
+  detLegend("ds-leg");
+  const meta = MET[DSV.m], points = [];
+  DETS.forEach((d, i) => METHODS.forEach(mt => {
+    const a = run("v2v4real", d.key, mt.key)[DSV.m], b = run("urbaning", d.key, mt.key)[DSV.m];
+    if (a === undefined || b === undefined) return;
+    points.push({ x: a, y: b, color: detColor(i), value: `${d.name} · ${mt.name}`,
+      tip: [["V2V4Real", meta.f(a)], ["UrbanIng-V2X (B)", meta.f(b)], ["Difference", (b - a >= 0 ? "+" : "−") + meta.f(Math.abs(b - a))]] });
+  }));
+  scatter($("ds-chart"), { points, square: true, diag: true, xLabel: `${meta.name} on V2V4Real`, yLabel: `${meta.name} on UrbanIng-V2X (B)`, aria: "V2V4Real vs UrbanIng" });
+  const below = points.filter(p => (meta.hi ? p.y < p.x : p.y > p.x)).length;
+  $("ds-ins").textContent = DSV.m.startsWith("ap")
+    ? `${below} of ${points.length} runs score lower on UrbanIng-V2X. Baseline ranking — V2V4Real: ${rank("v2v4real")}; UrbanIng: ${rank("urbaning")}. CoBEVT is last on both; F-Cooper and AttFuse are almost tied on V2V4Real. UrbanIng misses more vehicles, but its precision is higher.`
+    : `${below} of ${points.length} runs have worse ${meta.name} on UrbanIng-V2X: the error bars fit the second real dataset a bit less well.`;
+}
+
+/* sim-to-real */
+const SR = { m: "ap_50" }, IN = { m: "ap_50" };
+function srRender() {
+  const meta = MET[SR.m];
+  const ser = [["opv2v", "OPV2V test (sim → sim)", "--seq-1"], ["v2v4real", "V2V4Real (sim → real)", "--seq-2"], ["paper", "V2V4Real, trained on real (authors)", "--seq-3"]];
+  legend("sr-leg", ser.map(s => ({ name: s[1], color: css(s[2]) })));
+  const groups = DATA.simreal.map(r => ({ label: r.model, items: ser.map(s => ({ value: r[s[0]][SR.m], color: css(s[2]), display: `${meta.name} ${meta.f(r[s[0]][SR.m])}`, tip: [["Model", r.model + " (default OpenCOOD)"], ["Test", s[1]]] })) }));
+  groupedBar($("sr-chart"), { groups, yLabel: meta.name, height: 300 });
+  const f = DATA.simreal;
+  $("sr-ins").textContent = `On simulation these models reach ${meta.name} ${Math.min(...f.map(r => r.opv2v[SR.m])).toFixed(2)}–${Math.max(...f.map(r => r.opv2v[SR.m])).toFixed(2)}; on real data trained only on simulation, ${Math.min(...f.map(r => r.v2v4real[SR.m])).toFixed(2)}–${Math.max(...f.map(r => r.v2v4real[SR.m])).toFixed(2)}. CoBEVT default nearly collapses (see the intensity chart below).`;
+}
+function inRender() {
+  const meta = MET[IN.m];
+  const ser = [["real", "real V2V4Real intensity", "--seq-1"], ["fixed", "intensity set to 0.95", "--seq-3"]];
+  legend("in-leg", ser.map(s => ({ name: s[1], color: css(s[2]) })));
+  const groups = DATA.intensity.map(r => ({ label: r.model.replace(" (", "\n("), items: ser.map(s => ({ value: r[s[0]][IN.m], color: css(s[2]), display: `${meta.name} ${meta.f(r[s[0]][IN.m])}`, tip: [["Model", r.model], ["Input", s[1]], ["Change", (r.fixed[IN.m] - r.real[IN.m] >= 0 ? "+" : "−") + meta.f(Math.abs(r.fixed[IN.m] - r.real[IN.m]))]] })) }));
+  groupedBar($("in-chart"), { groups, yLabel: meta.name + " on V2V4Real", height: 320, xLabelLines: true });
+  const big = DATA.intensity.slice().sort((a, b) => (b.fixed[IN.m] - b.real[IN.m]) - (a.fixed[IN.m] - a.real[IN.m]))[0];
+  const up = DATA.intensity.filter(r => r.fixed[IN.m] > r.real[IN.m]), same = DATA.intensity.filter(r => r.fixed[IN.m] <= r.real[IN.m]).map(r => `${r.model}: ${meta.f(r.real[IN.m])} → ${meta.f(r.fixed[IN.m])}`);
+  $("in-ins").textContent = `${up.length} of ${DATA.intensity.length} models improve when the intensity looks like the simulation${same.length ? " (not: " + same.join("; ") + ")" : ""}. The biggest jump is ${big.model}: ${meta.f(big.real[IN.m])} → ${meta.f(big.fixed[IN.m])}. So a large part of the sim-to-real gap comes from the intensity channel.`;
+}
+
+/* ongoing */
+function ongoing() {
+  const v = DATA.v2xvit, box = $("v2x"); box.replaceChildren();
+  const t = h("table", null, box), hr = h("tr", null, h("thead", null, t));
+  ["Run", "", "AP@0.3", "AP@0.5", "AP@0.7"].forEach(c => h("th", null, hr, c));
+  const tb = h("tbody", null, t);
+  [["Thesis recipe, ep54", v.thesis], ["… intensity 0.95", v.thesis_int], ["OpenCOOD recipe, ep31", v.ocd], ["… intensity 0.95", v.ocd_int]].forEach(([n, r]) => {
+    const tr = h("tr", null, tb); h("td", null, tr, n); h("td", null, tr, "");
+    ["ap_30", "ap_50", "ap_70"].forEach(k => h("td", null, tr, r[k].toFixed(3)));
+  });
+  h("p", { class: "note" }, box, "Same model code in both runs; only the training recipe differs. The thesis-recipe model is strong (0.495 with intensity fixed) but depends heavily on intensity. A retrain with the OpenCOOD recipe in this repo is running again since 2026-12-01 (from epoch 36 of 60).");
+
+  const a = $("async"); a.replaceChildren();
+  h("p", { style: "margin-top:0" }, a, "Real messages arrive late. The other car's scan is taken from 100 ms (one frame) earlier than the ego car's scan. F-Cooper is being trained with this delay; AttFuse will follow.");
+  const t2 = h("table", null, a), hr2 = h("tr", null, h("thead", null, t2));
+  ["Model", "Delay at test", "AP@0.5", "AP@0.7"].forEach(c => h("th", null, hr2, c));
+  const tb2 = h("tbody", null, t2);
+  const find = (pre, suf) => DATA.async.find(r => r.name.startsWith(pre) && r.name.endsWith(suf));
+  const rows = [["F-Cooper baseline", "off", DATA.async_base], ["F-Cooper baseline", "on", find("fcooper_baseline", "delay_on")],
+                ["F-Cooper async", "off", find("fcooper_async", "delay_off")], ["F-Cooper async", "on", find("fcooper_async", "delay_on")]];
+  rows.forEach(([n, d, r]) => { const tr = h("tr", null, tb2); h("td", null, tr, n); h("td", null, tr, d);
+    h("td", null, tr, r ? r.ap_50.toFixed(3) : "pending"); h("td", null, tr, r ? r.ap_70.toFixed(3) : "pending"); });
+  if (!DATA.async.length) h("p", { class: "warn" }, a, "Pending: training is running. Results expected around 2026-12-02 02:00 UTC; re-run the page generator to fill them in.");
+}
+
+/* findings */
+function findings() {
+  const v = DATA.runs.v2v4real, u = DATA.runs.urbaning, box = $("find"); box.replaceChildren();
+  const lapF = DETS.map(d => dAP("v2v4real", d.key, "lap_full"));
+  const items = [
+    [`Laplace on the full network is the safe default.`, ` It does not retrain the detector (only a fitting pass over the training data), keeps AP@0.5 within ${fmtD(Math.min(...lapF))} to ${fmtD(Math.max(...lapF))} points on V2V4Real, and gives reg. ECE ${Math.min(...DETS.map(d => v[d.key].lap_full.regression_ece)).toFixed(3)}–${Math.max(...DETS.map(d => v[d.key].lap_full.regression_ece)).toFixed(3)}.`, "#tradeoff"],
+    [`Full network beats last layer.`, ` NLL drops on every detector (V2V4Real: ${DETS.map(d => v[d.key].lap_ll.nll.toFixed(1) + " → " + v[d.key].lap_full.nll.toFixed(1)).join(", ")}).`, "#laplace"],
+    [`VN-β-NLL is the best trained method where it keeps AP.`, ` AttFuse VN-β-NLL is the best run on both datasets (V2V4Real AP@0.5 ${v.attfuse.bnll.ap_50.toFixed(3)}, ECE ${v.attfuse.bnll.regression_ece.toFixed(3)}, NLL ${v.attfuse.bnll.nll.toFixed(2)}). On F-Cooper it loses ${Math.abs(dAP("v2v4real", "fcooper", "bnll")).toFixed(1)} points.`, "#explorer"],
+    [`VN-ES and MC-dropout usually cost accuracy.`, ` On V2V4Real they lose up to ${Math.abs(Math.min(...DETS.flatMap(d => ["vn_es", "mc02", "mc07"].map(m => dAP("v2v4real", d.key, m))))).toFixed(1)} AP points. VN-ES is the exception on UrbanIng (F-Cooper ${fmtD(dAP("urbaning", "fcooper", "vn_es"))}, CoBEVT ${fmtD(dAP("urbaning", "cobevt", "vn_es"))}).`, "#tradeoff"],
+    [`A higher dropout rate gives much better error bars.`, ` MC p 0.2 → 0.7 on V2V4Real, NLL: ${DETS.map(d => v[d.key].mc02.nll.toFixed(1) + " → " + v[d.key].mc07.nll.toFixed(1)).join(", ")}.`, "#mc"],
+    [`Tight boxes are the hardest part of sim-to-real.`, ` Baseline AP@0.7 is only ${Math.round(100 * Math.min(...DETS.map(d => v[d.key].base.ap_70 / v[d.key].base.ap_50)))}–${Math.round(100 * Math.max(...DETS.map(d => v[d.key].base.ap_70 / v[d.key].base.ap_50)))} % of AP@0.5.`, "#explorer"],
+    [`UrbanIng-V2X tells a similar story.`, ` CoBEVT is the weakest baseline on both datasets (F-Cooper and AttFuse swap places: ${v.fcooper.base.ap_50.toFixed(3)} vs ${v.attfuse.base.ap_50.toFixed(3)} on V2V4Real, ${u.fcooper.base.ap_50.toFixed(3)} vs ${u.attfuse.base.ap_50.toFixed(3)} on UrbanIng). AP@0.5 is about ${Math.round(100 * Math.min(...DETS.map(d => v[d.key].base.ap_50 - u[d.key].base.ap_50)))}–${Math.round(100 * Math.max(...DETS.map(d => v[d.key].base.ap_50 - u[d.key].base.ap_50)))} points lower, error bars a bit worse.`, "#datasets"],
+    [`LiDAR intensity explains a large part of the sim-to-real gap.`, ` Setting real intensity to a simulation-like value raises ${DATA.intensity.filter(r => r.fixed.ap_50 > r.real.ap_50).length} of ${DATA.intensity.length} models (AP@0.5); CoBEVT default goes from ${DATA.intensity[6].real.ap_50.toFixed(3)} to ${DATA.intensity[6].fixed.ap_50.toFixed(3)}.`, "#simreal"],
+  ];
+  for (const [b, rest, link] of items) {
+    const li = h("li", null, box); h("b", null, li, b); li.appendChild(document.createTextNode(rest + " "));
+    const a = h("a", { href: link }, li, "See chart →");
+  }
+}
+
+/* all numbers */
+const TB = { ds: "v2v4real", det: "all", sort: null, dir: 1 };
+function tbRender() {
+  const cols = [["det", "Detector"], ["method", "Method"], ["epoch", "Epoch"], ["ap_30", "AP@0.3"], ["ap_50", "AP@0.5"], ["ap_70", "AP@0.7"], ["d", "ΔAP@0.5"],
+    ["tp_50", "TP@0.5"], ["fp_50", "FP@0.5"], ["regression_ece", "Reg. ECE"], ["nll", "NLL"]];
+  if (TB.ds === "urbaning") cols.push(["a_ap_50", "AP@0.5 (A)"], ["a_nll", "NLL (A)"]);
+  const LOW = new Set(["fp_50", "regression_ece", "nll", "a_nll"]);
+  let rows = [];
+  DETS.forEach((d, di) => METHODS.forEach((mt, mi) => { const r = run(TB.ds, d.key, mt.key);
+    rows.push(Object.assign({ det: d.name, dk: d.key, di, mi, method: mt.name, d: mt.key === "base" ? null : dAP(TB.ds, d.key, mt.key) }, r)); }));
+  // best within detector
+  const best = {};
+  DETS.forEach(d => cols.slice(3).forEach(([k]) => { if (k === "d") return;
+    const vs = rows.filter(r => r.dk === d.key && r[k] !== undefined).map(r => r[k]);
+    if (vs.length) best[d.key + k] = LOW.has(k) ? Math.min(...vs) : Math.max(...vs); }));
+  if (TB.det !== "all") rows = rows.filter(r => r.dk === TB.det);
+  if (TB.sort) rows.sort((a, b) => { const x = a[TB.sort], y = b[TB.sort];
+    if (x === undefined || x === null) return 1; if (y === undefined || y === null) return -1;
+    return (typeof x === "string" ? x.localeCompare(y) : x - y) * TB.dir; });
+  const fm = (k, v) => v === undefined || v === null ? "–" : k === "d" ? fmtD(v) : k === "epoch" ? String(v) :
+    (k.startsWith("tp") || k.startsWith("fp")) ? Math.round(v).toLocaleString("en-US") : (k === "nll" || k === "a_nll") ? v.toFixed(2) : typeof v === "number" ? v.toFixed(3) : v;
+  const box = $("tb"); box.replaceChildren();
+  const t = h("table", null, box), hr = h("tr", null, h("thead", null, t));
+  cols.forEach(([k, n]) => { const th = h("th", { class: "sort", tabindex: "0", "aria-sort": TB.sort === k ? (TB.dir > 0 ? "ascending" : "descending") : "none" }, hr, n + (TB.sort === k ? (TB.dir > 0 ? " ▲" : " ▼") : ""));
+    const go = () => { if (TB.sort === k) TB.dir = -TB.dir; else { TB.sort = k; TB.dir = (LOW.has(k) || k === "det" || k === "method") ? 1 : -1; } tbRender(); };
+    th.addEventListener("click", go); th.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } }); });
+  const tb = h("tbody", null, t);
+  rows.forEach(r => { const tr = h("tr", null, tb);
+    cols.forEach(([k]) => { const isBest = best[r.dk + k] !== undefined && r[k] !== undefined && fm(k, r[k]) === fm(k, best[r.dk + k]);
+      h("td", isBest ? { class: "best" } : null, tr, fm(k, r[k])); }); });
+}
+
+/* ---------- wire up ---------- */
+function init() {
+  const dsOpts = [["v2v4real", "V2V4Real"], ["urbaning", "UrbanIng-V2X (B)"]];
+  seg("ex-ds", dsOpts, EX.ds, v => { EX.ds = v; exRender(); });
+  const sel = $("ex-m"); Object.entries(MET).forEach(([k, m]) => { const o = h("option", { value: k }, sel, m.name); if (k === EX.m) o.selected = true; });
+  sel.addEventListener("change", () => { EX.m = sel.value; exRender(); });
+  seg("ex-view", [["chart", "Chart"], ["table", "Table"]], EX.view, v => { EX.view = v; exRender(); });
+  later(exRender);
+
+  seg("to-ds", dsOpts, TO.ds, v => { TO.ds = v; toRender(); });
+  seg("to-y", [["regression_ece", "Reg. ECE"], ["nll", "NLL"]], TO.y, v => { TO.y = v; toRender(); });
+  const hl = $("to-hl"); h("option", { value: "all" }, hl, "All methods"); UNC.forEach(m => h("option", { value: m.key }, hl, m.name));
+  hl.addEventListener("change", () => { TO.hl = hl.value; toRender(); });
+  later(toRender);
+
+  const dm = [["nll", "NLL"], ["regression_ece", "Reg. ECE"], ["ap_50", "AP@0.5"]];
+  seg("lp-ds", dsOpts, LP.ds, v => { LP.ds = v; lpRender(); }); seg("lp-m", dm, LP.m, v => { LP.m = v; lpRender(); }); later(lpRender);
+  seg("mc-ds", dsOpts, MC.ds, v => { MC.ds = v; mcRender(); }); seg("mc-m", dm, MC.m, v => { MC.m = v; mcRender(); }); later(mcRender);
+  seg("ds-m", [["ap_50", "AP@0.5"], ["ap_70", "AP@0.7"], ["regression_ece", "Reg. ECE"]], DSV.m, v => { DSV.m = v; dsRender(); }); later(dsRender);
+  const apm = [["ap_30", "AP@0.3"], ["ap_50", "AP@0.5"], ["ap_70", "AP@0.7"]];
+  seg("sr-m", apm, SR.m, v => { SR.m = v; srRender(); }); later(srRender);
+  seg("in-m", apm, IN.m, v => { IN.m = v; inRender(); }); later(inRender);
+  seg("tb-ds", dsOpts, TB.ds, v => { TB.ds = v; tbRender(); });
+  const td = $("tb-det"); h("option", { value: "all" }, td, "All"); DETS.forEach(d => h("option", { value: d.key }, td, d.name));
+  td.addEventListener("change", () => { TB.det = td.value; tbRender(); });
+  later(tbRender);
+  later(tiles); ongoing(); findings();
+
+  // theme toggle
+  const btn = $("theme");
+  const isDark = () => document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  const label = () => { btn.textContent = isDark() ? "Light mode" : "Dark mode"; };
+  label();
+  btn.addEventListener("click", () => { document.documentElement.dataset.theme = isDark() ? "light" : "dark"; label(); RENDER.forEach(f => f()); });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { label(); RENDER.forEach(f => f()); });
+  let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => RENDER.forEach(f => f()), 120); });
+
+  // active section in nav
+  const links = [...document.querySelectorAll("#toc a")];
+  const io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) links.forEach(a => a.classList.toggle("on", a.getAttribute("href") === "#" + e.target.id)); }), { rootMargin: "-40% 0px -55% 0px" });
+  document.querySelectorAll("main section").forEach(s => io.observe(s));
+}
+init();
+</script>
+</body>
+</html>

@@ -196,7 +196,7 @@ loss:
     reg: 2.0
     energy_num_samples: 32
     # uncertainty loss is added on top of the baseline SmoothL1;
-    # detach_mean stops it from changing the box mean (keeps baseline AP)
+    # detach_mean stops it from changing the box mean directly (the shared backbone still gets its gradient)
     unc_weight: 1.0
     detach_mean: true
     log_var_min: -7.0

@@ -16,8 +16,8 @@ variance is the same as in training.
 For every V2V4Real test frame this script
 1. runs the model once and gives mean and variance to the regression ECE /
    NLL calculation (positive anchors),
-2. runs the normal OpenCOOD inference; each final box keeps the variance
-   of its anchor,
+2. post-processes the same output as normal OpenCOOD inference; each final
+   box keeps the variance of its anchor,
 3. counts AP / TP / FP at IoU 0.3 / 0.5 / 0.7 and writes eval.yaml to
    --model_dir; one npz file per frame goes to visualization_npz_vn/.
 
@@ -31,6 +31,7 @@ Usage
 import argparse
 import os
 import time
+from collections import OrderedDict
 
 import torch
 import open3d as o3d
@@ -38,7 +39,7 @@ from torch.utils.data import DataLoader
 import numpy as np
 
 import opencood.hypes_yaml.yaml_utils as yaml_utils
-from opencood.tools import train_utils, infrence_utils
+from opencood.tools import train_utils, infrence_utils, extra_gt
 from opencood.data_utils.datasets import build_dataset
 from opencood.visualization import vis_utils
 from opencood.utils import eval_utils
@@ -64,6 +65,7 @@ def test_parser():
                         help='whether to save prediction and gt result in npy file')
     parser.add_argument('--isSim', action='store_true',
                         help='whether the dataset is simulation dataset')
+    extra_gt.add_argument(parser)
     opt = parser.parse_args()
     return opt
 
@@ -94,6 +96,9 @@ def main():
                              shuffle=False,
                              pin_memory=False,
                              drop_last=False)
+
+    second_gt = (extra_gt.ExtraGT(hypes, opt.extra_gt_dir, opt.model_dir, opencood_dataset)
+                 if opt.extra_gt_dir else None)
 
     print('Creating Model')
     model = train_utils.create_model(hypes)
@@ -146,129 +151,77 @@ def main():
                 torch.cuda.synchronize()
 
             batch_data = train_utils.to_device(batch_data, device)
+            if second_gt is not None:
+                second_gt.next_frame(batch_data, device)
 
-            # ==========================================================
-            # VN uncertainty
-            #
-            # Only for variance-network models; skipped for normal models.
-            # variance = exp(log-variance)
-            #
-            # Note: the model is run once here for the variance, and once more
-            # below (infrence_utils) for the boxes. This is slower but simple.
-            # ==========================================================
-            vn_output_dict = model(batch_data['ego'])
+            output = model(batch_data['ego'])
+
+            # VN variance = exp(clamped log-variance); only VN models have it
             var = None
-            rlogvar = None
+            if 'rm_logvar' in output:
+                rlogvar = torch.clamp(output['rm_logvar'],
+                                      min=logvar_min, max=logvar_max)
+                var = torch.exp(rlogvar)
+                reg_calibration.update(reg_mean=output['rm'], reg_var=var,
+                                       batch_data=batch_data)
+                if second_gt is not None:
+                    second_gt.update_calibration(output['rm'], var)
 
-            if 'rm_logvar' in vn_output_dict:
-                rlogvar = torch.clamp(vn_output_dict['rm_logvar'],
-                                      min=logvar_min,
-                                      max=logvar_max)
-
-                if 'rm_var' in vn_output_dict:
-                    var = vn_output_dict['rm_var']
-                else:
-                    var = torch.exp(rlogvar)
-
-                reg_calibration.update(
-                    reg_mean=vn_output_dict['rm'],
-                    reg_var=var,
-                    batch_data=batch_data,
-                )
-            # ==========================================================
-
-            if opt.fusion_method == 'nofusion':
+            pred_var_tensor = None
+            if opt.fusion_method == 'intermediate':
+                # reuse the output above; each final box keeps the variance
+                # of its anchor
+                pred_box_tensor, pred_score, pred_var_tensor, gt_box_tensor = \
+                    opencood_dataset.post_process_with_variance(
+                        batch_data, OrderedDict(ego=output))
+                if pred_var_tensor is not None:
+                    # post_process_with_variance uses exp(rm_logvar) without
+                    # limits; apply the same limits as above
+                    pred_var_tensor = pred_var_tensor.clamp(
+                        min=float(np.exp(logvar_min)),
+                        max=float(np.exp(logvar_max)))
+            elif opt.fusion_method == 'nofusion':
                 pred_box_tensor, pred_score, gt_box_tensor = \
-                    infrence_utils.inference_no_fusion(batch_data,
-                                                       model,
+                    infrence_utils.inference_no_fusion(batch_data, model,
                                                        opencood_dataset)
-
             elif opt.fusion_method == 'late':
                 pred_box_tensor, pred_score, gt_box_tensor = \
-                    infrence_utils.inference_late_fusion(batch_data,
-                                                         model,
+                    infrence_utils.inference_late_fusion(batch_data, model,
                                                          opencood_dataset)
-
-            elif opt.fusion_method == 'early':
+            else:
                 pred_box_tensor, pred_score, gt_box_tensor = \
-                    infrence_utils.inference_early_fusion(batch_data,
-                                                          model,
+                    infrence_utils.inference_early_fusion(batch_data, model,
                                                           opencood_dataset)
 
-            elif opt.fusion_method == 'intermediate':
-                pred_box_tensor, pred_score, pred_var_tensor, gt_box_tensor = \
-                    infrence_utils.inference_intermediate_fusion_with_variance(
-                        batch_data,
-                        model,
-                        opencood_dataset)
-
-            else:
-                raise NotImplementedError('Only early, late and intermediate fusion is supported.')
-
-            if opt.fusion_method != 'intermediate':
-                pred_var_tensor = None
-            elif pred_var_tensor is not None:
-                # post_process_with_variance uses exp(rm_logvar) without limits; apply
-                # the same limits as in training and in the ECE / NLL above.
-                pred_var_tensor = pred_var_tensor.clamp(
-                    min=float(np.exp(logvar_min)), max=float(np.exp(logvar_max)))
-
-            # ==========================================================
-            # Save one npz file for the uncertainty plots (VN).
-            # The VN variance is saved as it is. Use the same script for the
-            # beta-NLL and ES models, with separate model folders.
-            # ==========================================================
+            # One npz file per frame for the uncertainty plots. A VN model
+            # only has box uncertainty, so there is no class uncertainty map.
             if var is not None:
-                pcd_np = batch_data['ego']['origin_lidar'][0]
-                if isinstance(pcd_np, torch.Tensor):
-                    pcd_np = pcd_np.detach().cpu().numpy()
-                else:
-                    pcd_np = np.asarray(pcd_np)
+                def to_np(x, empty_shape):
+                    if x is None:
+                        return np.empty(empty_shape, dtype=np.float32)
+                    return x.detach().cpu().numpy() if torch.is_tensor(x) \
+                        else np.asarray(x)
 
-                pred_np = (pred_box_tensor.detach().cpu().numpy()
-                           if pred_box_tensor is not None
-                           else np.empty((0, 8, 3), dtype=np.float32))
-                gt_np = (gt_box_tensor.detach().cpu().numpy()
-                         if gt_box_tensor is not None
-                         else np.empty((0, 8, 3), dtype=np.float32))
-                score_np = (pred_score.detach().cpu().numpy()
-                            if pred_score is not None
-                            else np.empty((0,), dtype=np.float32))
-
-                # A VN model only has box uncertainty, so no class uncertainty map is
-                # saved.
+                var_np = var.detach().cpu().numpy()
                 np.savez_compressed(
                     os.path.join(visualization_npz_dir, f"{i:05d}.npz"),
                     method=np.asarray("Variance Network"),
-                    pcd=pcd_np,
-                    gt_boxes=gt_np,
-                    pred_boxes=pred_np,
-                    pred_scores=score_np,
-                    regression_uncertainty=var.detach().cpu().numpy(),
-                    reg_variance=var.detach().cpu().numpy(),
-                    rm_var=var.detach().cpu().numpy(),
+                    pcd=to_np(batch_data['ego']['origin_lidar'][0], (0, 4)),
+                    gt_boxes=to_np(gt_box_tensor, (0, 8, 3)),
+                    pred_boxes=to_np(pred_box_tensor, (0, 8, 3)),
+                    pred_scores=to_np(pred_score, (0,)),
+                    regression_uncertainty=var_np,
+                    reg_variance=var_np,
+                    rm_var=var_np,
                     rm_logvar=rlogvar.detach().cpu().numpy(),
                     cav_lidar_range=np.asarray(cav_lidar_range, dtype=np.float32),
                 )
-            # ==========================================================
 
-            # AP counting
-            eval_utils.caluclate_tp_fp(pred_box_tensor,
-                                       pred_score,
-                                       gt_box_tensor,
-                                       result_stat,
-                                       0.5)
-
-            eval_utils.caluclate_tp_fp(pred_box_tensor,
-                                       pred_score,
-                                       gt_box_tensor,
-                                       result_stat,
-                                       0.3)
-            eval_utils.caluclate_tp_fp(pred_box_tensor,
-                                       pred_score,
-                                       gt_box_tensor,
-                                       result_stat,
-                                       0.7)
+            for iou in (0.5, 0.3, 0.7):
+                eval_utils.caluclate_tp_fp(pred_box_tensor, pred_score,
+                                           gt_box_tensor, result_stat, iou)
+            if second_gt is not None:
+                second_gt.score(pred_box_tensor, pred_score)
 
             if opt.save_npy:
                 # Use the folder 'npy_vn' (not 'npy') so files from inference_mc.py or
@@ -345,6 +298,8 @@ def main():
     else:
         eval_utils.eval_final_results(result_stat, opt.model_dir,
                                       reg_calibration.summary())
+    if second_gt is not None:
+        second_gt.finish()
 
     if opt.show_sequence:
         vis.destroy_window()

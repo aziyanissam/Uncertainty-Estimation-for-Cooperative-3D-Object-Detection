@@ -121,7 +121,11 @@ class BaseDataset(Dataset):
 
             # at least 1 cav should show up
             # at least 1 cav should show up
-            if self.train:
+            # train_params.shuffle_cav: True (default) = random CAV order
+            # in training, so the ego car is random. False = sorted order
+            # as in OpenCOOD, so the ego is always the lowest CAV id.
+            if self.train and \
+                    self.params['train_params'].get('shuffle_cav', True):
                 cav_list = [x for x in os.listdir(scenario_folder)
                             if os.path.isdir(
                         os.path.join(scenario_folder, x))]

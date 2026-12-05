@@ -37,7 +37,14 @@ class IntermediateFusionDataset(basedataset.BaseDataset):
         self.data_augmentor = DataAugmentor(params['data_augment'],
                                             train,
                                             intermediate=True)
-        self.isSim = True if params['dataset'] == 'opv2v' else False
+        # Simulated (OPV2V) or real data, taken from the config.
+        self.isSim = params['dataset'] == 'opv2v'
+        # postprocess.gt_min_corners: corners of a GT box that must be inside
+        # the range for it to be a label. 2 = V2V4Real rule (default),
+        # 8 = OpenCOOD rule. Only used on OPV2V, so the V2V4Real test ground
+        # truth never changes.
+        self.gt_min_corners = \
+            params['postprocess'].get('gt_min_corners', 2) if self.isSim else 2
 
     def generate_augment(self):
         flip = [None, None, None]
@@ -233,24 +240,20 @@ class IntermediateFusionDataset(basedataset.BaseDataset):
         # retrieve objects under ego coordinates
         object_bbx_center, object_bbx_mask, object_ids = \
             self.post_processor.generate_object_center([selected_cav_base],
-                                                       transformation_matrix if not self.isSim else ego_pose)
+                                                       transformation_matrix if not self.isSim else ego_pose,
+                                                       self.gt_min_corners)
 
         # filter lidar
         lidar_np = selected_cav_base['lidar_np']
         lidar_np = shuffle_points(lidar_np)
         # remove points that hit itself
         lidar_np = mask_ego_points(lidar_np)
-        # project the lidar to ego space
+        # project the lidar to ego space (OPV2V: from the lidar poses)
         if self.isSim:
-            lidar_np[:, :3] = box_utils.project_points_by_matrix_torch(
-                lidar_np[:, :3],
-                x1_to_x2(selected_cav_base['params']['lidar_pose'], ego_pose)
-            )
-        else:
-            lidar_np[:, :3] = box_utils.project_points_by_matrix_torch(
-                lidar_np[:, :3],
-                transformation_matrix
-            )
+            transformation_matrix = x1_to_x2(
+                selected_cav_base['params']['lidar_pose'], ego_pose)
+        lidar_np[:, :3] = box_utils.project_points_by_matrix_torch(
+            lidar_np[:, :3], transformation_matrix)
         # data augmentation
         lidar_np, object_bbx_center, object_bbx_mask = \
             self.augment(lidar_np, object_bbx_center, object_bbx_mask,
@@ -270,7 +273,8 @@ class IntermediateFusionDataset(basedataset.BaseDataset):
                                                      self.params['preprocess'][
                                                          'cav_lidar_range'],
                                                      self.params['postprocess'][
-                                                         'order'])
+                                                         'order'],
+                                                     self.gt_min_corners)
         object_ids = [int(x) for x in list(np.array(object_ids)[range_mask])]
         processed_lidar = self.pre_processor.preprocess(lidar_np)
 
@@ -455,18 +459,8 @@ class IntermediateFusionDataset(basedataset.BaseDataset):
 
     def post_process_with_variance(self, data_dict, output_dict):
         """
-        Same as post_process, but also returns the per-box regression
-        variance aligned with pred_box_tensor. Only meaningful for the
-        Variance Network model -- pred_var_tensor will be None if the
-        model output doesn't contain uncertainty.
-
-        Returns
-        -------
-        pred_box_tensor : torch.Tensor
-        pred_score : torch.Tensor
-        pred_var_tensor : torch.Tensor or None
-            Shape (N, 7), one variance vector per surviving predicted box.
-        gt_box_tensor : torch.Tensor
+        Same as post_process, but also returns the (N, 7) variance of every
+        predicted box (None if the model output has no variance).
         """
         pred_box_tensor, pred_score, pred_var_tensor = \
             self.post_processor.post_process_with_variance(data_dict,

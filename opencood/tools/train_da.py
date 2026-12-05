@@ -91,11 +91,11 @@ def main():
         model.to(device)
         DA_module.to(device)
 
-
     # define the loss
     criterion = train_utils.create_loss(hypes)
 
     # optimizer setup
+    # also optimise the domain-adaptation module
     optimizer = torch.optim.Adam(
         list(model.parameters()) + list(DA_module.parameters()),
         lr=hypes['optimizer']['lr'],
@@ -191,7 +191,6 @@ def main():
             ####DA Loss#####
             da_loss = DA_module(ouput_dict)
             losses = sum(loss for loss in da_loss.values())
-
 
             Total_loss = losses + final_loss
 

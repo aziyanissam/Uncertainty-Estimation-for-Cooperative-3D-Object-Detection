@@ -1,43 +1,27 @@
 """
-Two numbers that say how good the predicted box variance is:
-regression ECE and NLL.
+Regression calibration metrics: regression ECE and NLL.
 
-Both use the same data: every positive anchor (pos_equal_one = anchor that
-matches a ground-truth box) and its 7 encoded box values
-[x, y, z, h, w, l, sin(dyaw)]. For each value the method gives a mean and a
-variance, and we treat the prediction as a Gaussian N(mean, variance).
+Only positive anchors (anchors matched to a ground-truth box) are used, before
+the score threshold and NMS, so every method is scored on the same anchors.
+Each anchor has 7 encoded box values [x, y, z, h, w, l, yaw] with a predicted
+mean and variance, treated as independent Gaussians.
 
-Regression ECE (Feng et al., 2019, "Can We Trust You? ...")
-  If the variance is right, the true value should fall below the 10 %
-  quantile of the Gaussian in 10 % of the cases, below the 50 % quantile
-  in 50 % of the cases, and so on. We check this for 10 levels
-  p = 0.05, 0.15, ..., 0.95 and take the mean gap |measured - p|.
-  This is done for each of the 7 box values; the result is the mean of
-  the 7 numbers. 0 = perfect, about 0.5 = worst.
+Regression ECE
+    PIT = Phi(residual / std), Phi = standard normal CDF. For a calibrated
+    model, a fraction p of the PIT values is <= p. We check this at the levels
+    0.05, 0.15, ..., 0.95 and average |observed - p| over the levels and the
+    7 box values (Kuleshov et al. 2018, Feng et al. 2019). Lower is better.
 
-  Example: if 30 % of the true values fall below the 5 % quantile, the
-  variance is too small (the model is over-confident), and the ECE is
-  large.
+NLL
+    0.5 * (log(2 pi var) + residual^2 / var), summed over the 7 values and
+    averaged over the positive anchors. Lower is better; can be negative.
 
-  (Technically: we compute the "PIT value" Phi((y - mean) / std) for each
-  value and check that these PIT values are uniform on [0, 1].)
+The residual is target - mean, except for yaw where it is sin(target - mean),
+the same sin trick as in the training loss (a 180 degree flip counts as no
+error). So the yaw NLL is only an approximation.
 
-NLL (negative log-likelihood)
-  How likely the true values are under the predicted Gaussian:
-      NLL = 0.5 * (log(2 pi var) + (y - mean)^2 / var),
-  added up over the 7 box values and then averaged over positive anchors
-  (nats per box). Lower is better. It punishes both too small and too large
-  variances.
-
-Only running counts and sums are stored, so the millions of anchor
-predictions never need to be kept in memory.
-
-Usage (all inference scripts do this)
-    acc = RegressionCalibrationAccumulator(n_reg_levels=10)
-    for batch in test_loader:
-        ...
-        acc.update(reg_mean, reg_var, batch)       # [B, 7A, H, W]
-    eval_utils.eval_final_results(result_stat, out_dir, acc.summary())
+Only counts and sums are kept between batches, so memory does not grow with
+the size of the test set.
 """
 import math
 
@@ -45,164 +29,83 @@ import numpy as np
 import torch
 
 
-def _normal_cdf(z):
-    """Standard normal CDF Phi(z) for a torch tensor."""
-    # Phi(z) = 0.5 * (1 + erf(z / sqrt(2))), so SciPy is not needed.
-    return 0.5 * (1.0 + torch.erf(z / math.sqrt(2.0)))
-
-
-def _get_reg_targets(label_dict):
-    """Get the encoded box targets [B, H, W, 7A] from the label dict
-    (OpenCOOD calls them "targets"; two other names are also accepted)."""
-    for key in ("targets", "reg_targets", "regression_targets"):
-        if key in label_dict:
-            return label_dict[key]
-    raise KeyError(
-        "Could not find encoded regression targets in label_dict. "
-        "Expected one of: targets, reg_targets, regression_targets."
-    )
-
-
-def _as_bhwa(x, anchors):
-    """Bring an anchor label tensor to the shape [B, H, W, A]."""
-    if x.ndim != 4:
-        raise ValueError(f"Expected a 4-D label tensor, got {tuple(x.shape)}")
-    # OpenCOOD labels are normally [B,H,W,A].
-    if x.shape[-1] == anchors:
-        return x
-    # Also accept [B, A, H, W].
-    if x.shape[1] == anchors:
-        return x.permute(0, 2, 3, 1).contiguous()
-    raise ValueError(
-        f"Cannot align label shape {tuple(x.shape)} with {anchors} anchors."
-    )
-
-
-def _reg_to_bhwa7(x, anchors):
-    """Bring [B, 7*A, H, W] or [B, H, W, 7*A] to [B, H, W, A, 7]."""
-    if x.ndim == 5 and x.shape[-2:] == (anchors, 7):
-        return x
-    if x.ndim != 4:
-        raise ValueError(f"Expected 4-D regression tensor, got {tuple(x.shape)}")
-    if x.shape[1] == anchors * 7:
-        x = x.permute(0, 2, 3, 1).contiguous()
-    elif x.shape[-1] != anchors * 7:
-        raise ValueError(
-            f"Cannot align regression shape {tuple(x.shape)} with {anchors} anchors."
-        )
-    return x.reshape(x.shape[0], x.shape[1], x.shape[2], anchors, 7)
+BOX_DIM = 7
 
 
 class RegressionCalibrationAccumulator:
     """
-    Collects regression ECE and NLL frame by frame.
+    Collects regression ECE and NLL over all test batches.
 
-    Stored counts (over all frames so far)
-    --------------------------------------
-    reg_levels : [L]     the levels p_l = (l + 0.5) / L
-    reg_below  : [7, L]  for each box value: how many PIT values are <= p_l
-    reg_count  : [7]     for each box value: how many PIT values in total
-    nll_sum, nll_count   sum and count of the per-anchor NLL
+    n_reg_levels : number of PIT levels for the ECE (10 -> 0.05, ..., 0.95)
+    eps          : smallest allowed variance (avoids log(0) and division by 0)
     """
 
     def __init__(self, n_reg_levels=10, eps=1e-8):
-        """
-        Parameters
-        ----------
-        n_reg_levels : int
-            Number of levels L for the ECE (thesis: 10).
-        eps : float
-            Smallest allowed variance (avoids division by zero).
-        """
-        self.n_reg_levels = int(n_reg_levels)
-        self.eps = float(eps)
-
-        # Use the middle of each bin (0.05, 0.15, ...), never exactly 0 or 1.
-        self.reg_levels = (
-            np.arange(self.n_reg_levels, dtype=np.float64) + 0.5
-        ) / self.n_reg_levels
-        self.reg_below = np.zeros((7, self.n_reg_levels), dtype=np.int64)
-        self.reg_count = np.zeros(7, dtype=np.int64)
-
+        self.n_reg_levels = n_reg_levels
+        self.eps = eps
+        self.reg_levels = (np.arange(n_reg_levels) + 0.5) / n_reg_levels
+        self.reg_below = np.zeros((BOX_DIM, n_reg_levels), dtype=np.int64)
+        self.reg_count = np.zeros(BOX_DIM, dtype=np.int64)
         self.nll_sum = 0.0
         self.nll_count = 0
 
     @torch.no_grad()
     def update(self, reg_mean, reg_var, batch_data):
         """
-        Add one test batch.
+        Add one batch.
 
-        Parameters
-        ----------
-        reg_mean : Tensor [B, 7*A, H, W]
-            Mean of the encoded box values (same layout as the model's "rm").
-        reg_var : Tensor [B, 7*A, H, W]
-            Variance of the encoded box values (the total variance the method
-            gives: model part + noise part).
-        batch_data : dict
-            The batch. batch_data["ego"]["label_dict"] gives pos_equal_one
-            (which anchors match a ground-truth box) and the encoded targets.
+        reg_mean, reg_var : [B, 7A, H, W] encoded box mean and variance (the
+            variance itself, not std or log-variance). Channel a*7 + d is box
+            value d of anchor a.
+        batch_data : batch_data['ego']['label_dict'] has pos_equal_one
+            [B, H, W, A] and targets [B, H, W, 7A].
 
-        Only positive anchors are used. So all methods of the same detector are
-        scored on exactly the same anchors, no matter what they detect.
+        Batches without positive anchors change nothing. Non-finite values or
+        negative variances on positive anchors raise an error.
         """
-        label_dict = batch_data["ego"]["label_dict"]
-        anchors = int(reg_mean.shape[1]) // 7
-        pos = _as_bhwa(label_dict["pos_equal_one"], anchors).to(reg_mean.device)
-        pos_mask = pos > 0
-        if not pos_mask.any():
+        b, c, h, w = reg_mean.shape
+        labels = batch_data['ego']['label_dict']
+        mask = labels['pos_equal_one'].to(reg_mean.device) > 0
+        if not mask.any():
             return
 
-        target = _get_reg_targets(label_dict).to(reg_mean.device)
-        mu = _reg_to_bhwa7(reg_mean, anchors)[pos_mask]                # [Npos, 7]
-        var = _reg_to_bhwa7(reg_var, anchors).clamp_min(self.eps)[pos_mask]
-        target = _reg_to_bhwa7(target, anchors)[pos_mask]
+        def positives(x):
+            # [B, H, W, 7A] -> [N_positive, 7]
+            return x.reshape(b, h, w, c // BOX_DIM, BOX_DIM)[mask].double()
 
-        resid = target - mu
-        # Yaw: training uses sin(pred - gt) (add_sin_difference), so the
-        # predicted variance is the variance of sin(dyaw). Use the same error
-        # here. A 180-degree flip then counts as zero error, as in training.
-        resid[:, 6] = torch.sin(resid[:, 6])
-        resid = resid.double()
-        var = var.double()
+        mu = positives(reg_mean.permute(0, 2, 3, 1))
+        var = positives(reg_var.to(reg_mean.device).permute(0, 2, 3, 1))
+        target = positives(labels['targets'].to(reg_mean.device))
+        if not all(torch.isfinite(t).all() for t in (mu, var, target)):
+            raise ValueError('Nonfinite regression values on positive anchors.')
+        if (var < 0).any():
+            raise ValueError('Predictive variances must be nonnegative.')
+        var = var.clamp_min(self.eps)
 
-        # Regression ECE: PIT values for each box value.
-        pit = _normal_cdf(resid / torch.sqrt(var)).clamp(0.0, 1.0).cpu().numpy()
-        for d in range(7):
-            vals = pit[:, d]
-            vals = vals[np.isfinite(vals)]
-            if vals.size == 0:
-                continue
-            self.reg_count[d] += vals.size
-            # Count how many PIT values are below each level.
-            self.reg_below[d] += (vals[:, None] <= self.reg_levels[None, :]).sum(axis=0)
+        residual = target - mu
+        residual[:, -1] = torch.sin(residual[:, -1])
 
-        # NLL: add up the 7 box values, one number per positive anchor.
-        nll = 0.5 * (torch.log(2.0 * math.pi * var) + resid ** 2 / var)
+        pit = 0.5 * (1.0 + torch.erf(residual / torch.sqrt(var) / math.sqrt(2.0)))
+        nll = 0.5 * (math.log(2.0 * math.pi) + torch.log(var)
+                     + residual.square() / var)
         nll = nll.sum(dim=1)
-        nll = nll[torch.isfinite(nll)]
-        self.nll_sum += float(nll.sum())
-        self.nll_count += int(nll.numel())
+        if not torch.isfinite(nll).all():
+            raise ValueError('Nonfinite NLL on positive anchors.')
+
+        levels = torch.as_tensor(self.reg_levels, dtype=pit.dtype, device=pit.device)
+        below = torch.stack([(pit <= p).sum(dim=0) for p in levels], dim=1)
+        self.reg_below += below.cpu().numpy()
+        self.reg_count += pit.shape[0]
+        self.nll_sum += nll.sum().item()
+        self.nll_count += nll.numel()
 
     def summary(self):
-        """
-        Final results over all batches given to update().
-
-        Returns
-        -------
-        dict
-            regression_ece : mean over the 7 box values of
-                             mean over levels of |measured(p) - p|  (lower = better)
-            nll            : mean NLL per positive anchor, added up over the
-                             7 box values, in nats                  (lower = better)
-        NaN if no positive anchor was seen.
-        """
-        dim_eces = []
-        for d in range(7):
-            n = int(self.reg_count[d])
-            if n:
-                empirical = self.reg_below[d] / n
-                dim_eces.append(float(np.abs(empirical - self.reg_levels).mean()))
-        reg_ece = float(np.mean(dim_eces)) if dim_eces else float("nan")
-        nll = self.nll_sum / self.nll_count if self.nll_count else float("nan")
-        return {"regression_ece": reg_ece, "nll": float(nll)}
+        """{'regression_ece', 'nll'} over everything added so far (NaN if empty)."""
+        valid = self.reg_count > 0
+        if valid.any():
+            empirical = self.reg_below[valid] / self.reg_count[valid, None]
+            reg_ece = float(np.abs(empirical - self.reg_levels).mean())
+        else:
+            reg_ece = float('nan')
+        nll = self.nll_sum / self.nll_count if self.nll_count else float('nan')
+        return {'regression_ece': reg_ece, 'nll': float(nll)}

@@ -1,26 +1,7 @@
 """
 Diagonal Laplace approximation for OpenCOOD 3D detectors.
 
-The idea in short
------------------
-After training we have ONE set of weights, called theta_MAP. The Laplace
-approximation says: the "good" weights lie in a small Gaussian cloud around
-theta_MAP. We use a diagonal Gaussian, so every weight gets its own
-standard deviation (std):
-
-    weight_i ~ N(theta_MAP_i, sigma_i^2),   sigma_i^2 = alpha / (F_i + P0)
-
-    F_i    how strongly the training loss reacts to weight i ("curvature").
-           Large F_i -> the data fixes this weight well -> small sigma_i.
-           F is summed over all training frames.
-    P0     prior precision. It keeps sigma_i finite when F_i is ~0.
-           We choose it from the training data (optimize_prior_precision).
-    alpha  scales all variances. 1 = normal Laplace, 0 = no uncertainty.
-
-If we draw weights from this cloud and run the detector, the outputs change
-a little. How much they change is the epistemic (model) uncertainty.
-
-Which weights get a std ("scope")
+scope
 ---------------------------------
     "heads" : only the two last layers, cls_head and reg_head
               ("last layer" in the thesis tables).
@@ -36,16 +17,6 @@ values of positive anchors as Gaussian outputs.
 The laplace-torch library is used to store the posterior and to draw
 weight samples (see set_posterior).
 
-How to use it (see tools/compute_laplace.py and tools/inference_laplace.py)
----------------------------------------------------------------------------
-    lap = DiagonalLaplace(model, param_scope="heads")
-    lap.fit_ggn_diag(train_loader, to_device)     # once, on OPV2V train
-    lap.save("laplace_curvature.pth")
-    ...
-    lap.load("laplace_curvature.pth")
-    p0 = lap.optimize_prior_precision(alpha=1.0)
-    lap.set_posterior(alpha=1.0, prior_precision=p0)
-    out = lap.predict_raw(ego_data, T=10)         # T runs with random weights
 
 Tensor shapes used in this file
 -------------------------------

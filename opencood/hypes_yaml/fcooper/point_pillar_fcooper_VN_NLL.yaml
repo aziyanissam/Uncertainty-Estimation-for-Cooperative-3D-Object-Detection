@@ -109,7 +109,7 @@ loss:
     cls_weight: 1.0
     reg: 2.0
     # uncertainty loss is added on top of the baseline SmoothL1;
-    # detach_mean stops it from changing the box mean (keeps baseline AP)
+    # detach_mean stops it from changing the box mean directly (the shared backbone still gets its gradient)
     unc_weight: 1.0
     detach_mean: true
     # beta-NLL (Seitzer et al. 2022): weight NLL by stop_grad(var)^beta

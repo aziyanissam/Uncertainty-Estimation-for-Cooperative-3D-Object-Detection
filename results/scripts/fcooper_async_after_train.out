@@ -1,0 +1,56 @@
+waiting for training to finish: Tue Dec  1 11:30:25 AM UTC 2026
+training finished: EXIT CODE 0  Wed Dec  2 10:38:36 PM UTC 2026
+/data/s2/aziya_master/V2V4Real/opencood/tools/det_val_loss.py:54: FutureWarning: You are using `torch.load` with `weights_only=False` (the current default value), which uses the default pickle module implicitly. It is possible to construct malicious pickle data which will execute arbitrary code during unpickling (See https://github.com/pytorch/pytorch/blob/main/SECURITY.md#untrusted-models for more details). In a future release, the default value for `weights_only` will be flipped to `True`. This limits the functions that could be executed during unpickling. Arbitrary objects will no longer be allowed to be loaded via this mode unless they are explicitly allowlisted by the user via `torch.serialization.add_safe_globals`. We recommend you start setting `weights_only=True` for any use case where you don't have full control of the loaded file. Please open an issue on GitHub for any issues related to this experimental feature.
+  model.load_state_dict(torch.load(path, map_location='cpu'))
+too many cavs
+too many cavs
+31,0.341743,0.201775,0.139968,0.341743
+32,0.289493,0.180595,0.108899,0.289493
+33,0.290658,0.190582,0.100077,0.290658
+34,0.302618,0.191137,0.111481,0.302618
+35,0.310077,0.204691,0.105386,0.310077
+36,0.325371,0.175104,0.150268,0.325371
+37,0.293372,0.171770,0.121602,0.293372
+38,0.296958,0.172638,0.124319,0.296958
+39,0.409716,0.273432,0.136284,0.409716
+40,0.282694,0.163773,0.118922,0.282694
+41,0.258553,0.155006,0.103546,0.258553
+42,0.262294,0.152365,0.109929,0.262294
+43,0.301250,0.195611,0.105639,0.301250
+44,0.274505,0.155991,0.118514,0.274505
+45,0.240231,0.146845,0.093387,0.240231
+46,0.278551,0.173775,0.104776,0.278551
+47,0.239453,0.146744,0.092709,0.239453
+48,0.248659,0.149448,0.099211,0.248659
+49,0.263330,0.165266,0.098063,0.263330
+50,0.242712,0.147277,0.095435,0.242712
+51,0.234029,0.134920,0.099109,0.234029
+52,0.230159,0.139851,0.090308,0.230159
+53,0.217333,0.128532,0.088801,0.217333
+54,0.229278,0.138725,0.090554,0.229278
+55,0.249049,0.152450,0.096600,0.249049
+56,0.226632,0.138706,0.087925,0.226632
+57,0.217280,0.129392,0.087888,0.217280
+58,0.225322,0.135870,0.089452,0.225322
+59,0.216764,0.128832,0.087932,0.216764
+60,0.227768,0.137425,0.090343,0.227768
+best epoch: 59  Thu Dec  3 04:43:16 AM UTC 2026
+inference fcooper_async_best_ep59_delay_off: Thu Dec  3 04:43:16 AM UTC 2026
+  exit 0  
+inference fcooper_async_best_ep59_delay_on: Thu Dec  3 04:45:22 AM UTC 2026
+  exit 0  
+inference fcooper_baseline_best_ep59_delay_on: Thu Dec  3 04:47:28 AM UTC 2026
+  exit 0  
+# F-Cooper async vs baseline on V2V4Real test
+
+Score threshold 0.2, 1,993 frames. Delay = non-ego CAV LiDAR + pose from 100 ms (1 frame) earlier.
+Async model trained with the same delay (config opencood/hypes_yaml/async/point_pillar_fcooper_async.yaml),
+checkpoint chosen by lowest OPV2V val. detection loss over epochs 31-60 (results/checkpoint_selection/fcooper_async_val_loss.csv).
+
+| Model | Delay at test | AP@0.3 | AP@0.5 | AP@0.7 | TP / FP @0.5 |
+|---|---|---|---|---|---|
+| F-Cooper baseline (ep59) | off | 0.521 | 0.462 | 0.158 | 18,966 / 6,123 |
+| F-Cooper baseline (ep59) | on (100 ms) | 0.501 | 0.418 | 0.132 | 18,034 / 7,040 |
+| F-Cooper async (ep59) | off | 0.307 | 0.273 | 0.124 | 11,258 / 3,695 |
+| F-Cooper async (ep59) | on (100 ms) | 0.289 | 0.241 | 0.112 | 10,526 / 4,293 |
+ALL DONE Thu Dec  3 04:50:16 AM UTC 2026

@@ -100,7 +100,8 @@ class BasePostprocessor(object):
 
     def generate_object_center(self,
                                cav_contents,
-                               reference_lidar_pose):
+                               reference_lidar_pose,
+                               min_num_corners=2):
         """
         Retrieve all objects in a format of (n, 7), where 7 represents
         x, y, z, l, w, h, yaw or x, y, z, h, w, l, yaw.
@@ -112,6 +113,10 @@ class BasePostprocessor(object):
 
         reference_lidar_pose : np.ndarray
             The final target lidar pose with length 6.
+
+        min_num_corners : int
+            A box is kept if at least this many of its 8 corners are inside
+            the range. 2 = V2V4Real rule (default), 8 = OpenCOOD rule.
 
         Returns
         -------
@@ -137,7 +142,8 @@ class BasePostprocessor(object):
                                         output_dict,
                                         reference_lidar_pose,
                                         filter_range,
-                                        self.params['order'])
+                                        self.params['order'],
+                                        min_num_corners)
 
         object_np = np.zeros((self.params['max_num'], 7))
         mask = np.zeros(self.params['max_num'])
