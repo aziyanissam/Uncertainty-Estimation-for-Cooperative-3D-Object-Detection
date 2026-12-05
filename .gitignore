@@ -27,3 +27,6 @@ data/
 
 # Large outputs
 *.npz
+
+# Results folder
+results/
