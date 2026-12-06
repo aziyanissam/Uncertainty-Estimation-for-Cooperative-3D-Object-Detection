@@ -60,14 +60,14 @@ from metrics.uncertainty_matching_utils import bev_iou_matrix
 from opencood.data_utils.datasets import build_dataset
 from opencood.hypes_yaml.yaml_utils import load_yaml
 from opencood.tools import train_utils
-from opencood.tools.inference_laplace import (
+from opencood.uncertainty_laplace.inference_laplace import (
     aleatoric_variance,
     build_bayesian_output,
     laplace_forward_glm,
     laplace_forward_linearized,
     move_to_device,
 )
-from opencood.uncertainty.diagonal_laplace import DiagonalLaplace
+from opencood.uncertainty_laplace.diagonal_laplace import DiagonalLaplace
 
 # Probability levels drawn as lines.
 LEVELS = [0.1, 0.3, 0.5, 0.7, 0.9]

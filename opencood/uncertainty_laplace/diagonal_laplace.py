@@ -990,7 +990,7 @@ class DiagonalLaplace:
             reg_samples         [T, B, 7A, H, W]
 
         Note: the faster "glm" and "linearized" methods are in
-        tools/inference_laplace.py, not here.
+        uncertainty_laplace/inference_laplace.py, not here.
         """
 
         if T < 1:

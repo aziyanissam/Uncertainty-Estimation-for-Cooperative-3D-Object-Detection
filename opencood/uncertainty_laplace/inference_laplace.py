@@ -31,9 +31,9 @@ data. This script uses that file. For every test frame it:
 
 Usage
 -----
-    python opencood/tools/inference_laplace.py \
+    python opencood/uncertainty_laplace/inference_laplace.py \
         --model_dir opencood/logs/<run> --param_scope heads
-    python opencood/tools/inference_laplace.py \
+    python opencood/uncertainty_laplace/inference_laplace.py \
         --model_dir opencood/logs/<run> --param_scope full --num_samples 200
 """
 
@@ -51,7 +51,7 @@ from opencood.data_utils.datasets import build_dataset
 from opencood.hypes_yaml.yaml_utils import load_yaml
 from opencood.tools import train_utils, extra_gt
 from opencood.utils import eval_utils
-from opencood.uncertainty.diagonal_laplace import DiagonalLaplace
+from opencood.uncertainty_laplace.diagonal_laplace import DiagonalLaplace
 from opencood.models.sub_modules import fuse_utils
 from opencood.models.sub_modules import torch_transformation_utils
 from einops import rearrange

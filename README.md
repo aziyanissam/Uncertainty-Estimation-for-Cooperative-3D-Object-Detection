@@ -191,12 +191,12 @@ Two steps: compute the curvature on the OPV2V training set, then test on V2V4Rea
 
 ```shell
 # Last layer (detection heads only)
-python opencood/tools/compute_laplace.py   --model_dir <test_folder> --laplace_dir <laplace_out> --param_scope heads
-python opencood/tools/inference_laplace.py --model_dir <test_folder> --laplace_dir <laplace_out> --param_scope heads
+python opencood/uncertainty_laplace/compute_laplace.py   --model_dir <test_folder> --laplace_dir <laplace_out> --param_scope heads
+python opencood/uncertainty_laplace/inference_laplace.py --model_dir <test_folder> --laplace_dir <laplace_out> --param_scope heads
 
 # Full network
-python opencood/tools/compute_laplace.py   --model_dir <test_folder> --laplace_dir <laplace_out> --param_scope full
-python opencood/tools/inference_laplace.py --model_dir <test_folder> --laplace_dir <laplace_out> --param_scope full
+python opencood/uncertainty_laplace/compute_laplace.py   --model_dir <test_folder> --laplace_dir <laplace_out> --param_scope full
+python opencood/uncertainty_laplace/inference_laplace.py --model_dir <test_folder> --laplace_dir <laplace_out> --param_scope full
 ```
 
 Good to know:
@@ -359,8 +359,8 @@ config is its thesis baseline with only the delay switched on. Every model is te
 | `results/thesis_work_overview.md` | Full write-up: configs, runs, all result tables, findings |
 | `opencood/models/*_VN.py`, `*_MC.py` | Detectors with a variance head / with MC-dropout (each VN model is its baseline plus the head from `sub_modules/var_head.py`) |
 | `opencood/loss/point_pillar_VN_loss_ES.py`, `point_pillar_VN_loss_NLL.py` | Energy Score and β-NLL losses (shared part in `point_pillar_VN_loss_base.py`) |
-| `opencood/uncertainty/diagonal_laplace.py` | Diagonal Laplace approximation (curvature, prior, predictive) |
-| `opencood/tools/` | Training, checkpoint selection (`det_val_loss.py`), inference, Laplace and visualization scripts |
+| `opencood/uncertainty_laplace/` | Laplace: `diagonal_laplace.py` (curvature, prior, predictive), `compute_laplace.py` (fit on OPV2V train), `inference_laplace.py` (test) |
+| `opencood/tools/` | Training, checkpoint selection (`det_val_loss.py`), inference (baseline, VN, MC-dropout) and visualization scripts |
 | `opencood/tools/extra_gt.py` | Scores the same predictions against a second label set (`--extra_gt_dir`, used for UrbanIng-V2X) |
 | `results/scripts/` | Evaluation batch scripts (V2V4Real, UrbanIng-V2X) and the LiDAR figure scripts |
 | `metrics/` | Regression ECE + NLL (`calibration_utils.py`) and the BEV uncertainty heatmap (`plot_heatmap.py`) |

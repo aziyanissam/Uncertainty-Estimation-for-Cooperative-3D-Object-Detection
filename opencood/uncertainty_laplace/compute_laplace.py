@@ -16,11 +16,11 @@ builds the posterior and tests on V2V4Real.
 Usage
 -----
     # last layer (cls_head + reg_head), exact GGN
-    python opencood/tools/compute_laplace.py \
+    python opencood/uncertainty_laplace/compute_laplace.py \
         --model_dir opencood/logs/<run> --param_scope heads
 
     # whole network, sampled Fisher (one fake label per frame)
-    python opencood/tools/compute_laplace.py \
+    python opencood/uncertainty_laplace/compute_laplace.py \
         --model_dir opencood/logs/<run> --param_scope full
 
 Output
@@ -53,7 +53,7 @@ if PROJECT_ROOT not in sys.path:
 from opencood.data_utils.datasets import build_dataset
 from opencood.hypes_yaml.yaml_utils import load_yaml
 from opencood.tools import train_utils
-from opencood.uncertainty.diagonal_laplace import DiagonalLaplace
+from opencood.uncertainty_laplace.diagonal_laplace import DiagonalLaplace
 
 
 # ---------------------------------------------------------------------

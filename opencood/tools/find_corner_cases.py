@@ -33,7 +33,7 @@ from metrics.uncertainty_matching_utils import bev_iou_matrix
 from opencood.data_utils.datasets import build_dataset
 from opencood.hypes_yaml.yaml_utils import load_yaml
 from opencood.tools import train_utils
-from opencood.tools.inference_laplace import move_to_device
+from opencood.uncertainty_laplace.inference_laplace import move_to_device
 from opencood.tools.visualize_object_uncertainty import _np, footprint
 
 

@@ -51,7 +51,7 @@ from shapely.geometry import Polygon as ShapelyPolygon
 
 from opencood.data_utils.datasets import build_dataset
 from opencood.hypes_yaml.yaml_utils import load_yaml
-from opencood.tools.inference_laplace import move_to_device
+from opencood.uncertainty_laplace.inference_laplace import move_to_device
 from opencood.tools.inference_mc import enable_mc_dropout, probability_to_logit
 from opencood.tools.visualize_object_uncertainty import (
     CASE_NAMES,
